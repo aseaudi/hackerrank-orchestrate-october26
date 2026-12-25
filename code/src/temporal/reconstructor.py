@@ -211,11 +211,10 @@ class TemporalReconstructor:
                     users = set(USER_REF_RE.findall(text))
                     emails = set(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
                                             text.lower()))
-                    for u in users:
-                        if u in known_users:
-                            continue
-                        known_users.add(u)
-                    # resources referencing a known user or a case email
+                    # Only the resolved subject's user reference is trusted here.
+                    # Do not promote every user_N mentioned by a seed record into
+                    # known_users: multi-record evidence commonly contains decoys.
+                    # resources referencing the resolved user or a case email
                     for ob2 in self._observations_referencing(users & known_users,
                                                               emails & known_emails,
                                                               audit_at):

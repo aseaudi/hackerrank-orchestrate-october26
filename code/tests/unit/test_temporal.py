@@ -163,15 +163,15 @@ def test_reference_from_other_resource_is_not_state_evidence():
     assert tl is None or tl.state == ResourceState.UNKNOWN
 
 
-def test_activity_claim_fallback_when_unobserved():
+def test_delete_success_claim_does_not_establish_absence_when_unobserved():
     acts = [ActivityRow(activity_id="activity_1", event_time=datetime(2026, 9, 1, tzinfo=timezone.utc),
                         event_type="DELETE_RECORD", source_system="deletion_worker",
                         target_system="account_service", resource_id="account_006",
                         reported_result="SUCCESS", details="")]
     r = _recon([], acts)
     tl = r._build_timeline("account_006", AUDIT)
-    assert tl.state == ResourceState.ABSENT
-    assert any("activity claim" in n for n in tl.notes)
+    assert tl.state == ResourceState.UNKNOWN
+    assert any("activity claims only" in n for n in tl.notes)
 
 
 def test_activity_claim_not_overriding_observation():
@@ -184,3 +184,32 @@ def test_activity_claim_not_overriding_observation():
     r = _recon(obs, acts)
     tl = r._build_timeline("account_005", AUDIT)
     assert tl.state == ResourceState.PRESENT  # observation wins over claim
+
+
+def test_cluster_does_not_expand_through_unrelated_user_reference():
+    seed = _obs(ObservationKind.RECORD_PRESENT, "account_001", "account_service",
+                customer_reference="user_01", related_user="user_99", email="a@b.com")
+    unrelated = _obs(ObservationKind.RECORD_PRESENT, "export_099", "export_service",
+                     owner_user="user_99")
+
+    class ScopedIndex(FakeIndex):
+        def observations_for_resource(self, rid, before=None):
+            return [ob for ob in (seed, unrelated) if ob.resource_id == rid]
+
+    index = ScopedIndex([seed, unrelated])
+    recon = TemporalReconstructor(index)
+
+    # Return only observations containing a requested identifier, as the real
+    # inverted index does.
+    def observations_for_identifiers(idents, before=None):
+        wanted = set(idents)
+        out = []
+        for ob in (seed, unrelated):
+            blob = ob.excerpt + " " + " ".join(str(v) for v in ob.fields.values())
+            if any(token in blob for token in wanted):
+                out.append(ob)
+        return out
+    index.observations_for_identifiers = observations_for_identifiers
+
+    rec = recon.discover_cluster(IDENT, AUDIT)
+    assert set(rec.timelines) == {"account_001"}
