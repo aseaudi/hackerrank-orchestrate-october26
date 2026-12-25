@@ -151,6 +151,23 @@ def test_graph_unresolved_identity_deletion_request_fails_loudly(deps, index, mo
     assert diags.get("manual_review") is True
 
 
+def test_graph_reconstruction_failure_fails_loudly(deps, index, mock_llm):
+    """A reconstructor exception must not crash the case: it is recorded and
+    routed to explicit failure with manual review."""
+    def boom(*a, **kw):
+        raise RuntimeError("simulated reconstructor failure")
+
+    deps.reconstructor.discover_cluster = boom
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.steps == []
+    assert "evidence_reconstruction_failed" in (result.error or "")
+    assert diags.get("manual_review") is True
+
+
 def test_batch_runner_resume_and_isolation(deps, index, mock_llm, tmp_path):
     results_file = tmp_path / "results.jsonl"
     diag_file = tmp_path / "diag.jsonl"

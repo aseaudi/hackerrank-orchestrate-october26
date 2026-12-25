@@ -94,11 +94,24 @@ def build_graph(deps: WorkflowDeps):
 
     def gather_evidence_node(state: CaseGraphState) -> CaseGraphState:
         req: DeletionRequest = state["request"]
-        rec = deps.reconstructor.discover_cluster(state["identity"], req.audit_at)
         diags = dict(state.get("diagnostics", {}))
+        try:
+            rec = deps.reconstructor.discover_cluster(state["identity"], req.audit_at)
+        except Exception as exc:
+            # A reconstructor failure must not crash the case: record it and fail
+            # explicitly for manual review instead of fabricating a cluster.
+            log.exception("%s: evidence reconstruction failed", req.case_id)
+            return {"errors": state.get("errors", []) + [f"evidence_reconstruction_failed: {exc}"],
+                    "diagnostics": diags}
         diags["cluster"] = sorted(rec.timelines.keys())
         diags["expansion_notes"] = rec.expansion_notes
         return {"rec": rec, "diagnostics": diags}
+
+    def route_after_gather(state: CaseGraphState) -> str:
+        if any(e.startswith("evidence_reconstruction_failed")
+               for e in state.get("errors", [])):
+            return "fail_case"
+        return "evaluate_policy"
 
     def route_after_identity(state: CaseGraphState) -> str:
         if state["identity"].user_id:
@@ -327,7 +340,10 @@ def build_graph(deps: WorkflowDeps):
         "gather_evidence": "gather_evidence",
         "fail_case": "fail_case",
     })
-    g.add_edge("gather_evidence", "evaluate_policy")
+    g.add_conditional_edges("gather_evidence", route_after_gather, {
+        "evaluate_policy": "evaluate_policy",
+        "fail_case": "fail_case",
+    })
     g.add_edge("evaluate_policy", "investigate")
     g.add_conditional_edges("investigate", route_after_investigate, {
         "finalize_not_applicable": "finalize_not_applicable",
