@@ -244,34 +244,62 @@ def test_cluster_does_not_expand_through_unrelated_user_reference():
     assert set(rec.timelines) == {"account_001"}
 
 
-def test_risk_activity_discovers_flow_and_restore_resources():
-    flow = _obs(ObservationKind.FIELD_VALUE, "data_flow_001", "integration_service",
-                enabled="true")
+def test_risk_activities_tie_to_established_resources_and_discover_downstream():
+    """Real activity details never carry user identifiers: risk activities are
+    tied to the case through resources already established (LINK rows / evidence
+    seeds) and may discover the downstream resources they reference. Activities
+    after audit_at must not inform discovery."""
+    link = ActivityRow("activity_link", datetime(2026, 8, 1, tzinfo=timezone.utc),
+                       "LINK_RESOURCE_IDENTITY", "data_catalog", "backup_service",
+                       "backup_001", "SUCCESS",
+                       "Data catalog linked backup_001 to a@b.com and user_01.")
     backup = _obs(ObservationKind.FIELD_VALUE, "backup_001", "backup_service",
                   restore_allowed="true", archive_present="true")
-    activities = [
-        ActivityRow("activity_flow", AUDIT, "CHECK_DATA_FLOW", "deletion_worker",
-                    "integration_service", "data_flow_001", "SUCCESS",
-                    "data flow data_flow_001 for a@b.com remains enabled"),
-        ActivityRow("activity_backup", AUDIT, "CHECK_RESTORE_ACCESS", "deletion_worker",
-                    "backup_service", "backup_001", "SUCCESS",
-                    "archive backup_001 for a@b.com can still be restored"),
-    ]
+    downstream = _obs(ObservationKind.FIELD_VALUE, "search_777", "search_service",
+                      event="index_query_completed", result="hit")
+    restore = ActivityRow("activity_restore", datetime(2026, 8, 20, tzinfo=timezone.utc),
+                          "RESTORE_BACKUP", "backup_service", "search_service",
+                          "backup_001", "SUCCESS",
+                          "Restore job repopulated downstream resource search_777.")
+    later_restore = ActivityRow("activity_later", datetime(2026, 10, 1, tzinfo=timezone.utc),
+                                "RESTORE_BACKUP", "backup_service", "search_service",
+                                "backup_001", "SUCCESS",
+                                "Restore job repopulated downstream resource search_888.")
+    activities = [link, restore, later_restore]
 
     class ActivityIndex(FakeIndex):
         def observations_for_identifiers(self, idents, before=None):
             return []
 
-        def observations_for_resource(self, rid, before=None):
-            return [ob for ob in (flow, backup) if ob.resource_id == rid]
+        def activities_for_resource(self, rid, before=None):
+            return [a for a in activities if a.resource_id == rid
+                    and (before is None or a.event_time <= before)]
 
-        def activities_for_identifiers(self, idents, before=None):
-            return activities
-
-    rec = TemporalReconstructor(ActivityIndex([flow, backup], activities)).discover_cluster(
-        IDENT, AUDIT)
-    assert rec.timelines["data_flow_001"].state == ResourceState.ACTIVE
+    rec = TemporalReconstructor(ActivityIndex([backup, downstream],
+                                              activities)).discover_cluster(IDENT, AUDIT)
+    # backup_001 is established via the LINK row; its pre-audit restore job
+    # references search_777, which carries no identifier of its own
+    assert "backup_001" in rec.timelines
+    assert "search_777" in rec.timelines
+    assert "search_888" not in rec.timelines
     assert rec.timelines["backup_001"].state == ResourceState.ACTIVE
+
+
+def test_marketing_heuristic_ignores_mention_document_text():
+    doc = _obs(ObservationKind.MENTION, "analytics_9914", "analytics_platform")
+    doc.excerpt = ("Handover packet: the analytics platform still stores a contact "
+                   "record for every signup; email_opt_in flags were never purged.")
+    assert _recon([])._category_for([doc], "analytics_platform", "analytics_9914") \
+        == "ANALYTICS_PROFILE"
+
+
+def test_marketing_heuristic_reads_structured_log_excerpt():
+    ob = _obs(ObservationKind.RECORD_PRESENT, "analytics_9914", "analytics_platform",
+              rows="1", correlation_key="44a65154")
+    ob.excerpt = ('resource_id=analytics_9914 event=contact_lookup_completed '
+                  'email_opt_in=true')
+    assert _recon([])._category_for([ob], "analytics_platform", "analytics_9914") \
+        == "MARKETING_PROFILE"
 
 
 def test_risk_activity_checks_establish_citable_states():

@@ -188,18 +188,6 @@ class TemporalReconstructor:
                      if a.event_type == "LINK_RESOURCE_IDENTITY"]
         link_resources = {a.resource_id for a in link_acts if a.resource_id}
 
-        # Activity rows can identify flow/restore resources that have no direct
-        # identifier in the initial evidence search. They are discovery hints
-        # only: the timeline still requires an eligible evidence observation to
-        # establish PRESENT/ACTIVE/BLOCKED/DISABLED state.
-        activity_resources: set[str] = set()
-        for act in self.index.activities_for_identifiers(idents, before=audit_at):
-            if act.event_type not in RISK_ACTIVITY_TYPES:
-                continue
-            if act.resource_id:
-                activity_resources.add(act.resource_id)
-            activity_resources.update(m.group(0) for m in RES_TOKEN_RE.finditer(act.details))
-
         # seed resources from eligible observations:
         #  - structured observations: structured + full-text tokens
         #  - mentions (documents/OCR): only tokens co-located with case identifiers
@@ -210,6 +198,23 @@ class TemporalReconstructor:
             else:
                 seeds |= resource_tokens(ob)
         seeds |= link_resources
+
+        # Activity rows can identify flow/restore resources that have no direct
+        # identifier in the initial evidence search. Real activity details never
+        # carry user identifiers, so risk activities are tied to the case through
+        # the resources already established above (evidence seeds or LINK rows):
+        # the resources they act on, plus downstream resources they reference
+        # ("connector repopulated search_X"), are discovery hints only. A
+        # timeline still requires its own eligible evidence or risk-activity
+        # state, and only activities at or before audit_at may inform discovery.
+        activity_resources: set[str] = set()
+        for rid in sorted(seeds):
+            for act in self.index.activities_for_resource(rid, before=audit_at):
+                if act.event_type not in RISK_ACTIVITY_TYPES:
+                    continue
+                if act.resource_id:
+                    activity_resources.add(act.resource_id)
+                activity_resources.update(m.group(0) for m in RES_TOKEN_RE.finditer(act.details))
         seeds |= activity_resources
 
         # expansion pass 1: user references and case emails inside eligible observations
@@ -446,11 +451,15 @@ class TemporalReconstructor:
     def _category_for(self, eligible: list[Observation], system: str,
                       resource_id: str) -> str:
         for ob in eligible:
-            blob = (ob.excerpt + " " + " ".join(str(v) for v in ob.fields.values())).lower()
-            if system == "analytics_platform" and (
-                    "contact_lookup" in blob or "contact record" in blob or
-                    "email_opt_in" in blob):
-                return "MARKETING_PROFILE"
+            # The analytics->marketing signals are log/event vocabulary carried by
+            # structured observations (bounded log-line excerpts or fields). Never
+            # scan the full text of unstructured mention documents, and skip blob
+            # building entirely for other systems.
+            if system == "analytics_platform" and ob.kind != ObservationKind.MENTION:
+                blob = (ob.excerpt + " " + " ".join(str(v) for v in ob.fields.values())).lower()
+                if ("contact_lookup" in blob or "contact record" in blob or
+                        "email_opt_in" in blob):
+                    return "MARKETING_PROFILE"
             rt = (ob.record_type or "").upper()
             if rt in ("USER_PROFILE", "SEARCH_INDEX_ENTRY", "ANALYTICS_PROFILE",
                       "SUPPORT_MESSAGE", "SUPPORT_ATTACHMENT", "USER_EXPORT", "DATA_FLOW",
