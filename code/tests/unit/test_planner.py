@@ -125,6 +125,33 @@ def test_compliant_case_is_complete_with_citations(planner):
     assert all(s.evidence_id for s in plan.steps)  # COMPLETE verifications cite evidence
 
 
+def test_missing_retained_record_blocks_complete_without_delete(planner):
+    tl = _timeline("audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
+                   ResourceState.ABSENT)
+    evaluations = {"audit_record_1": planner.engine.evaluate(
+        tl.resource_id, tl.system_id, tl.category, tl.state, tl.exposed_fields)}
+    rec = _rec({tl.resource_id: tl})
+    plan = planner.plan(_req(), _identity(), rec, evaluations,
+                        InvestigationJudgement(status="COMPLETE"))
+
+    assert plan.status == "INCOMPLETE"
+    assert all(step.operation != "DELETE_RECORD" for step in plan.steps)
+    assert not any(step.phase == Phase.FINDING for step in plan.steps)
+    assert any("retained record" in concern for concern in plan.coverage_concerns)
+
+
+def test_unexpected_retained_state_is_coverage_only(planner):
+    tl = _timeline("audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
+                   ResourceState.ACTIVE)
+    evaluations = {"audit_record_1": planner.engine.evaluate(
+        tl.resource_id, tl.system_id, tl.category, tl.state, tl.exposed_fields)}
+    plan = planner.plan(_req(), _identity(), _rec({tl.resource_id: tl}), evaluations,
+                        InvestigationJudgement(status="INCOMPLETE"))
+
+    assert all(step.operation != "DELETE_RECORD" for step in plan.steps)
+    assert any("retained record" in concern for concern in plan.coverage_concerns)
+
+
 def test_empty_cluster_cannot_be_complete(planner):
     rec = _rec({})
     plan = planner.plan(_req(), _identity(), rec, {},

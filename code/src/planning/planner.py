@@ -55,6 +55,7 @@ class PlannedResource:
     evidence_id: str = ""
     rationale: str = ""
     state_source: str = "deterministic"   # deterministic | llm
+    coverage_gap: bool = False
 
 
 @dataclass
@@ -129,6 +130,16 @@ class StepPlanner:
             violated = det_violation is not None
             violation = det_violation
             verify_op = det_verify
+            coverage_gap = bool(
+                ev and ev.required_action == "RETAIN" and not ev.satisfied
+                and (ev.violation is None
+                     or ev.violation.remediation_op == "DELETE_RECORD"))
+            if coverage_gap:
+                concerns.append(f"{rid}: retained record state is not established or the record is missing")
+                # RETAIN is a preservation requirement. A bad state is a
+                # coverage concern, never permission to delete the record.
+                violation = None
+                violated = False
             if j is not None:
                 try:
                     j_state = ResourceState(j.state)
@@ -191,18 +202,20 @@ class StepPlanner:
                 resource_id=rid, system_id=tl.system_id, category=tl.category,
                 state=state, violated=violated, violation=violation, verify_op=verify_op,
                 evidence_id=evidence_id or "", rationale=(j.rationale if j else ""),
-                state_source=state_source)
+                state_source=state_source, coverage_gap=coverage_gap)
 
         # ---- status determination with deterministic gate
         llm_status = judgement.status if judgement else "INCOMPLETE"
         if llm_status not in ("COMPLETE", "INCOMPLETE"):
             llm_status = "INCOMPLETE"
         violations = [p for p in planned.values() if p.violated]
-        if violations:
+        retained_gaps = [p for p in planned.values() if p.coverage_gap]
+        if violations or retained_gaps:
             status = "INCOMPLETE"
             if llm_status == "COMPLETE":
-                discrepancies.append(
-                    "LLM said COMPLETE but evidenced violations exist; forced INCOMPLETE")
+                reason = "retained-record coverage gaps" if retained_gaps and not violations \
+                    else "evidenced violations"
+                discrepancies.append(f"LLM said COMPLETE but {reason} exist; forced INCOMPLETE")
         else:
             # No violations: respect the LLM's contextual status, but an INCOMPLETE
             # call needs a concrete basis (concerns about this user's evidence);
@@ -242,7 +255,9 @@ class StepPlanner:
             #  COMPLETE -> every clustered resource with a determinate final state
             #  INCOMPLETE -> the whole cluster (account + remediated + retained + compliant)
             verify = None
-            if p.violated and p.violation is not None:
+            if p.coverage_gap:
+                verify = None
+            elif p.violated and p.violation is not None:
                 verify = p.violation.verify_op
             elif p.verify_op:
                 verify = p.verify_op
