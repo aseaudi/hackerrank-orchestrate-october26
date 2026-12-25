@@ -352,7 +352,8 @@ class TemporalReconstructor:
             fam0 = family_of(resource_id)
             sys0 = SYSTEM_BY_FAMILY.get(fam0, "") or "unknown"
             tl = ResourceTimeline(resource_id=resource_id, system_id=sys0,
-                                  category=CATEGORY_BY_SYSTEM.get(sys0, ""))
+                                  category=CATEGORY_BY_FAMILY.get(
+                                      fam0, CATEGORY_BY_SYSTEM.get(sys0, "")))
             tl.activities = acts
             activity_state = self._risk_state_from_activities(
                 resource_id, tl.category, acts, None)
@@ -457,25 +458,26 @@ class TemporalReconstructor:
                       "MARKETING_PROFILE", "CACHE_ENTRY", "EMAIL_DELIVERY_LOG",
                       "PRODUCT_TELEMETRY", "LEGAL_HOLD_RECORD"):
                 return rt
-            if rt in ("customer_profiles",):
+            rt_lower = (ob.record_type or "").lower()
+            if rt_lower in ("customer_profiles",):
                 return "USER_PROFILE"
-            if rt in ("customer_search_documents", "search_documents_primary"):
+            if rt_lower in ("customer_search_documents", "search_documents_primary"):
                 return "SEARCH_INDEX_ENTRY"
-            if rt in ("customer_analytics_profiles", "customer_analytics_reports", "profiles"):
+            if rt_lower in ("customer_analytics_profiles", "customer_analytics_reports", "profiles"):
                 return "ANALYTICS_PROFILE"
-            if rt in ("support_conversations", "support_records", "tickets"):
+            if rt_lower in ("support_conversations", "support_records", "tickets"):
                 return "SUPPORT_MESSAGE"
-            if rt in ("ticket_attachments",):
+            if rt_lower in ("ticket_attachments",):
                 return "SUPPORT_ATTACHMENT"
-            if rt in ("customer_exports", "customer_export_jobs", "exports"):
+            if rt_lower in ("customer_exports", "customer_export_jobs", "exports"):
                 return "USER_EXPORT"
-            if rt in ("connector_subscriptions", "connector_configurations", "connectors"):
+            if rt_lower in ("connector_subscriptions", "connector_configurations", "connectors"):
                 return "DATA_FLOW"
-            if rt in ("backup_restore_entries", "backup_catalog", "restore_entries"):
+            if rt_lower in ("backup_restore_entries", "backup_catalog", "restore_entries"):
                 return "BACKUP_ARCHIVE"
-            if rt in ("security_audit_records", "security_audit_events", "audit_records"):
+            if rt_lower in ("security_audit_records", "security_audit_events", "audit_records"):
                 return "SECURITY_AUDIT_LOG"
-            if rt in ("deleted_customer_references",):
+            if rt_lower in ("deleted_customer_references",):
                 return "ACCOUNT_TOMBSTONE"
             if ob.fields.get("file_name") or ob.fields.get("attachment"):
                 return "SUPPORT_ATTACHMENT"

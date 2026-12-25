@@ -63,6 +63,22 @@ def test_resource_family_categories_cover_secondary_systems():
     assert recon._category_for([], "notification_service", "email_delivery_19") == "EMAIL_DELIVERY_LOG"
 
 
+def test_category_record_type_matching_is_case_insensitive():
+    ob = _obs(ObservationKind.RECORD_PRESENT, "support_19", "support_platform")
+    ob.record_type = "Support_Records"
+    assert _recon([])._category_for([ob], "support_platform", "support_19") == "SUPPORT_MESSAGE"
+
+
+def test_activity_only_timeline_uses_family_category():
+    activity = ActivityRow(activity_id="activity_object_1",
+                           event_time=datetime(2026, 9, 1, tzinfo=timezone.utc),
+                           event_type="SYNC_RECORD", source_system="support_platform",
+                           target_system="support_platform", resource_id="object_19",
+                           reported_result="SUCCESS", details="")
+    tl = _recon([], [activity])._build_timeline("object_19", AUDIT)
+    assert tl.category == "SUPPORT_ATTACHMENT"
+
+
 def test_analytics_contact_lookup_is_marketing_profile():
     ob = _obs(ObservationKind.RECORD_PRESENT, "analytics_9914", "analytics_platform",
               event="contact_lookup_completed", email_opt_in="true")
