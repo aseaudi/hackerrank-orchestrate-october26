@@ -179,6 +179,11 @@ def build_graph(deps: WorkflowDeps):
         diags = dict(state.get("diagnostics", {}))
         diags["discrepancies"] = plan.discrepancies
         diags["coverage_concerns"] = plan.coverage_concerns
+        if plan.status == "INCOMPLETE" and not any(
+                step.phase == Phase.FINDING for step in plan.steps):
+            diags["manual_review"] = True
+            log.error("%s: no grounded finding can be emitted for incomplete plan; "
+                      "flagging manual review", req.case_id)
         return {"plan": plan, "status": plan.status, "steps": plan.steps,
                 "diagnostics": diags}
 
@@ -225,9 +230,13 @@ def build_graph(deps: WorkflowDeps):
         """Explicit failure path: no fabricated determination."""
         req: DeletionRequest = state["request"]
         errors = state.get("errors", []) or ["investigation_failed"]
+        log.error("%s: unable to produce a grounded output row; manual review required",
+                  req.case_id)
+        diagnostics = dict(state.get("diagnostics", {}))
+        diagnostics["manual_review"] = True
         result = CaseResult(case_id=req.case_id, deletion_status=DeletionStatus.INCOMPLETE,
                             steps=[], error="; ".join(errors))
-        return {"result": result}  # type: ignore[typeddict-item]
+        return {"result": result, "diagnostics": diagnostics}  # type: ignore[typeddict-item]
 
     g = StateGraph(CaseGraphState)
     g.add_node("load_case", load_case)

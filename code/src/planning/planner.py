@@ -221,10 +221,22 @@ class StepPlanner:
                     else "evidenced violations"
                 discrepancies.append(f"LLM said COMPLETE but {reason} exist; forced INCOMPLETE")
         else:
-            # No violations: respect the LLM's contextual status, but an INCOMPLETE
-            # call needs a concrete basis (concerns about this user's evidence);
-            # otherwise fall back to COMPLETE with a recorded discrepancy.
-            status = llm_status
+            # A missing/failed judgement must not decide status when the
+            # reconstructed evidence already proves every resource's state.
+            # Conversely, unresolved states remain an explicit coverage gap.
+            grounded = bool(planned) and all(
+                p.state != ResourceState.UNKNOWN and bool(p.evidence_id)
+                for p in planned.values())
+            if grounded:
+                status = "COMPLETE"
+                if llm_status != "COMPLETE":
+                    discrepancies.append(
+                        "deterministic evidence proves compliance; ignored non-COMPLETE LLM status")
+            else:
+                status = llm_status
+                if status == "INCOMPLETE":
+                    concerns.append(
+                        "no violation was grounded and at least one resource lacks a provable state")
             if status == "INCOMPLETE" and not concerns and judgement is not None \
                     and judgement.resource_judgements:
                 all_compliant = all(

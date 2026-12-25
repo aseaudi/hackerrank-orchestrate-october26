@@ -125,6 +125,16 @@ def test_compliant_case_is_complete_with_citations(planner):
     assert all(s.evidence_id for s in plan.steps)  # COMPLETE verifications cite evidence
 
 
+def test_grounded_compliance_does_not_depend_on_llm_status(planner):
+    tl = _timeline("account_001", "account_service", "USER_PROFILE",
+                   ResourceState.ABSENT)
+    evaluations = {"account_001": planner.engine.evaluate(
+        tl.resource_id, tl.system_id, tl.category, tl.state, tl.exposed_fields)}
+    plan = planner.plan(_req(), _identity(), _rec({tl.resource_id: tl}), evaluations, None)
+    assert plan.status == "COMPLETE"
+    assert plan.steps and all(s.phase == Phase.VERIFICATION for s in plan.steps)
+
+
 def test_missing_retained_record_blocks_complete_without_delete(planner):
     tl = _timeline("audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
                    ResourceState.ABSENT)
