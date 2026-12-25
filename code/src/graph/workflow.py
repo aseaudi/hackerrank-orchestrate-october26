@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 from typing import Any, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -158,19 +159,26 @@ def build_graph(deps: WorkflowDeps):
                     judgement.authorizes_deletion is not None:
                 update["authorizes_deletion"] = judgement.authorizes_deletion
             # The tool loop may uncover a resource absent from the initial
-            # identity cluster. Admit it only when the temporal reconstructor
-            # can ground it in eligible evidence; never trust an LLM-only ID.
+            # identity cluster. search_evidence results are global, multi-user
+            # data, so a named resource is admitted only when the temporal
+            # reconstructor can ground it in eligible evidence AND the subject
+            # owns it (a subject identifier inside one of its observations, or
+            # a LINK activity); never trust an LLM-only ID.
             rec = state["rec"]
             evaluations = dict(state["evaluations"])
             added = []
+            new_timelines = dict(rec.timelines)
             for resource_judgement in judgement.resource_judgements:
                 rid = resource_judgement.resource_id
-                if rid in rec.timelines:
+                if rid in new_timelines:
                     continue
                 timeline = deps.reconstructor._build_timeline(rid, req.audit_at)
                 if timeline is None or not (timeline.observations or timeline.mentions):
                     continue
-                rec.timelines[rid] = timeline
+                if not deps.reconstructor.subject_grounded(
+                        rid, timeline, state["identity"], req.audit_at):
+                    continue
+                new_timelines[rid] = timeline
                 evaluations[rid] = deps.engine.evaluate(
                     rid, timeline.system_id, timeline.category, timeline.state,
                     timeline.exposed_fields,
@@ -180,8 +188,13 @@ def build_graph(deps: WorkflowDeps):
                     policy_intent=timeline.policy_intent)
                 added.append(rid)
             if added:
-                diags["tool_discovered_resources"] = sorted(added)
-                update["rec"] = rec
+                # Copy-on-write: never mutate the state's ReconstructedCase in
+                # place, so reinvestigation cannot silently accumulate additions
+                # on an object shared with earlier passes.
+                diags["tool_discovered_resources"] = sorted(
+                    set(diags.get("tool_discovered_resources", [])) | set(added))
+                update["rec"] = replace(rec, timelines=new_timelines,
+                                        expansion_notes=list(rec.expansion_notes))
                 update["evaluations"] = evaluations
             return update
         except (LLMProviderError, LLMParseError) as exc:

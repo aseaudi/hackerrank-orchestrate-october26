@@ -344,6 +344,35 @@ class TemporalReconstructor:
                     out.append(ob)
         return out
 
+    # ------------------------------------------------------------------ ownership gate
+
+    def subject_grounded(self, resource_id: str, timeline: "ResourceTimeline",
+                         identity: ResolvedIdentity, audit_at: datetime) -> bool:
+        """Ownership gate for resources the investigator's tool loop discovered.
+
+        search_evidence results are global, multi-user data: the LLM can name a
+        resource that has eligible evidence but belongs to another user. Admit
+        such a resource only when the subject owns it:
+          * a LINK_RESOURCE_IDENTITY activity at or before audit_at ties the
+            resource to one of the subject's identifiers, or
+          * one of the resource's own eligible observations contains one of the
+            subject's identifiers (email, phone, hash, or user reference).
+        Eligibility uses the same identifier lookups as cluster seeding, so
+        normalization (emails, phones, hashes) stays consistent.
+        """
+        idents = [i for i in identity.all_identifiers if i]
+        for act in self.index.activities_for_identifiers(idents, before=audit_at):
+            if act.event_type == "LINK_RESOURCE_IDENTITY" and act.resource_id == resource_id:
+                return True
+        subject_obs = {id(ob) for ob in
+                       self.index.observations_for_identifiers(idents, before=audit_at)}
+        if not subject_obs:
+            return False
+        for ob in list(timeline.observations) + list(timeline.mentions):
+            if id(ob) in subject_obs:
+                return True
+        return False
+
     # ------------------------------------------------------------------ timelines
 
     def _build_timeline(self, resource_id: str, audit_at: datetime) -> Optional[ResourceTimeline]:

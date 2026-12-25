@@ -8,7 +8,7 @@ Scenarios covered (per the engineering spec):
   3. active data flows                    8. missing / inaccessible evidence
   4. backup restoration risks             9. anonymize-vs-delete treatment
   5. retained tombstones                 10. legitimately retained records
-  + replication drift, NOT_APPLICABLE requests
+   + replication drift, NOT_APPLICABLE requests, tool-loop subject admission
 """
 from __future__ import annotations
 
@@ -22,13 +22,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "code"))
 
 from adversarial.mini_dataset import MiniDataset  # noqa: E402
-from src.agents.investigator import InvestigationJudgement  # noqa: E402
+from src.agents.investigator import InvestigationJudgement, ResourceJudgement  # noqa: E402
+from src.config import AppConfig  # noqa: E402
+from src.graph.workflow import WorkflowDeps, build_graph, run_case  # noqa: E402
 from src.identity.resolver import IdentityResolver  # noqa: E402
 from src.ingestion.index import EvidenceIndex  # noqa: E402
 from src.models import DeletionRequest, Phase, ResourceState  # noqa: E402
 from src.policies.engine import PolicyEngine  # noqa: E402
 from src.planning.planner import StepPlanner  # noqa: E402
 from src.temporal.reconstructor import TemporalReconstructor  # noqa: E402
+
+from conftest import MockLLM  # noqa: E402
 
 
 H_OLD = "b2" * 32
@@ -334,3 +338,103 @@ def test_not_applicable_request_short_circuits():
 
     out = classify_request(llm, R(), "mock", "case_na")
     assert out.authorizes_deletion is False
+
+
+# ---------------------------------------------------------------- tool-loop admission
+
+def _run_graph(root: Path, case_id: str, judgement: InvestigationJudgement):
+    """Full graph over a mini dataset with a scripted investigator judgement."""
+    index = EvidenceIndex(root).build()
+    llm = MockLLM()
+    llm.structured_fn = lambda node, schema, prompt: (
+        judgement if node == "investigate" else None)
+    cfg = AppConfig(dataset_dir=root)
+    deps = WorkflowDeps(index, llm, cfg)
+    req = [r for r in index.load_requests() if r.case_id == case_id][0]
+    graph = build_graph(deps)
+    return run_case(graph, deps, req)
+
+
+def test_tool_loop_rejects_unrelated_users_resource(tmp_path):
+    """search_evidence is global: the investigator may name another user's record.
+    A tool-discovered resource enters the plan only when the subject owns it."""
+    ds = MiniDataset(tmp_path)
+    ds.add_identity("user_11", "Subject S", "s@ubj.com", "+111", "a1" * 32,
+                    "2026-01-01T00:00:00Z")
+    ds.add_identity("user_12", "Other O", "o@ther.com", "+222", "b2" * 32,
+                    "2026-01-01T00:00:00Z")
+    ds.add_request("case_adm1", "s@ubj.com", "2026-09-01T00:00:00Z", "NOT_STARTED",
+                   "2026-09-02T00:00:00Z", "2026-09-10T00:00:00Z",
+                   "Please delete my account and all my personal data.")
+    ds.add_sql_evidence("inv.sql", "customer_data_inventory_capture",
+                        "2026-09-09T00:00:00Z",
+                        _sql_profile_table([
+                            ("account_011", "user_11", "Subject S", "s@ubj.com", "+111",
+                             "a1" * 32, "ACTIVE", "2026-09-01T00:00:00Z"),
+                        ]))
+    # decoy: another user's export, with eligible evidence of its own
+    ds.add_evidence("evidence/records/decoy_export.json",
+                    "records_assurance_snapshot_bundle", "2026-09-09T00:00:00Z",
+                    _bundle({"captured_at": "2026-09-09T00:00:00Z",
+                             "data_store": "export_service",
+                             "collection": "customer_exports",
+                             "records": [{"resource_id": "export_012",
+                                          "owner_email": "o@ther.com",
+                                          "customer_reference": "user_12",
+                                          "available": True}]}))
+    ds.write()
+    judgement = InvestigationJudgement(
+        authorizes_deletion=True, status="INCOMPLETE",
+        status_rationale="tool found a leftover export",
+        resource_judgements=[ResourceJudgement(
+            resource_id="export_012", system_id="export_service",
+            category="USER_EXPORT", state="PRESENT", violated=True,
+            treatment="DELETE", rationale="export still available",
+            evidence_id="evidence_02")],
+        coverage_concerns=[], evidence_requests=[])
+    result, diags = _run_graph(ds.root, "case_adm1", judgement)
+    assert all(s.resource_id != "export_012" for s in result.steps)
+    assert "export_012" not in diags.get("tool_discovered_resources", [])
+    # the subject's own record is still planned from the initial cluster
+    assert any(s.resource_id == "account_011" for s in result.steps)
+
+
+def test_tool_loop_admits_subject_grounded_resource(tmp_path):
+    """A resource the initial cluster missed but whose eligible evidence names
+    the subject (distant mention) is admitted by the tool loop."""
+    ds = MiniDataset(tmp_path)
+    ds.add_identity("user_13", "Subject T", "t@subj.com", "+333", "c3" * 32,
+                    "2026-01-01T00:00:00Z")
+    ds.add_request("case_adm2", "t@subj.com", "2026-09-01T00:00:00Z", "NOT_STARTED",
+                   "2026-09-02T00:00:00Z", "2026-09-10T00:00:00Z",
+                   "Please delete my account and all my personal data.")
+    ds.add_sql_evidence("inv.sql", "customer_data_inventory_capture",
+                        "2026-09-09T00:00:00Z",
+                        _sql_profile_table([
+                            ("account_013", "user_13", "Subject T", "t@subj.com", "+333",
+                             "c3" * 32, "ACTIVE", "2026-09-01T00:00:00Z"),
+                        ]))
+    # mention names export_055 and the subject identifier far apart (>200 chars),
+    # so cluster seeding misses it but the resource is still subject-linked
+    body = ("Handover note: package export_055 was reviewed during the migration "
+            "audit and flagged for retention discussion with the data protection "
+            "team because the archive contains historical delivery confirmations "
+            "and billing artifacts that require separate handling before any purge "
+            "window can be scheduled. The requester t@subj.com confirmed the "
+            "package still exists in the export service archive.")
+    assert len(body) < 600
+    ds.add_evidence("evidence/documents/handover.txt", "handover_document",
+                    "2026-09-09T00:00:00Z", "- " + body)
+    ds.write()
+    judgement = InvestigationJudgement(
+        authorizes_deletion=True, status="INCOMPLETE",
+        status_rationale="handover document mentions a leftover export",
+        resource_judgements=[ResourceJudgement(
+            resource_id="export_055", system_id="export_service",
+            category="USER_EXPORT", state="UNKNOWN", violated=False,
+            rationale="named in the handover document")],
+        coverage_concerns=[], evidence_requests=[])
+    result, diags = _run_graph(ds.root, "case_adm2", judgement)
+    assert "export_055" in diags.get("tool_discovered_resources", [])
+    # the subject's own record is still planned
+    assert any(s.resource_id == "account_013" for s in result.steps)

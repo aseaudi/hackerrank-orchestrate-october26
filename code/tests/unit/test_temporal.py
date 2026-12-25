@@ -369,3 +369,93 @@ def test_timeline_policy_intent_excludes_post_audit_activity():
                 t=datetime(2026, 9, 20, tzinfo=timezone.utc))  # after AUDIT (9/15)
     tl = _recon([], [early, late])._build_timeline("analytics_1", AUDIT)
     assert tl.policy_intent == "ANONYMIZE"
+
+
+# ---------------------------------------------------------------- subject grounding
+
+def _scoped_index(observations, activities=None):
+    """FakeIndex whose identifier lookups return only rows that actually contain
+    one of the requested identifiers, mirroring the real inverted index."""
+    class Scoped(FakeIndex):
+        def observations_for_identifiers(self, idents, before=None):
+            wanted = {i.lower() for i in idents}
+            out = []
+            for ob in observations:
+                if before is not None and (ob.captured_at is None
+                                           or ob.captured_at > before):
+                    continue
+                blob = (ob.excerpt + " " +
+                        " ".join(str(v) for v in ob.fields.values())).lower()
+                if any(w in blob for w in wanted):
+                    out.append(ob)
+            return out
+
+        def activities_for_identifiers(self, idents, before=None):
+            wanted = {i.lower() for i in idents}
+            out = []
+            for a in (activities or []):
+                if before is not None and a.event_time > before:
+                    continue
+                blob = a.details.lower()
+                if a.resource_id in wanted or any(w in blob for w in wanted):
+                    out.append(a)
+            return out
+
+    return Scoped(observations, activities)
+
+
+def test_subject_grounded_admits_resource_containing_subject_identifier():
+    ob = _obs(ObservationKind.RECORD_PRESENT, "account_001", "account_service",
+              email="a@b.com", customer_reference="user_01")
+    recon = TemporalReconstructor(_scoped_index([ob]))
+    tl = recon._build_timeline("account_001", AUDIT)
+    assert recon.subject_grounded("account_001", tl, IDENT, AUDIT)
+
+
+def test_subject_grounded_via_user_reference_only():
+    ob = _obs(ObservationKind.RECORD_PRESENT, "audit_record_1", "security_service",
+              subject_reference="user_01", event_name="deletion_reviewed")
+    recon = TemporalReconstructor(_scoped_index([ob]))
+    tl = recon._build_timeline("audit_record_1", AUDIT)
+    assert recon.subject_grounded("audit_record_1", tl, IDENT, AUDIT)
+
+
+def test_subject_grounded_rejects_unrelated_user_resource():
+    decoy = _obs(ObservationKind.RECORD_PRESENT, "export_099", "export_service",
+                 owner_email="other@z.com", customer_reference="user_99")
+    recon = TemporalReconstructor(_scoped_index([decoy]))
+    tl = recon._build_timeline("export_099", AUDIT)
+    assert tl is not None and tl.observations  # eligible evidence exists...
+    assert not recon.subject_grounded("export_099", tl, IDENT, AUDIT)  # ...but no subject link
+
+
+def test_subject_grounded_accepts_subject_link_activity():
+    link = ActivityRow("activity_link", datetime(2026, 8, 1, tzinfo=timezone.utc),
+                       "LINK_RESOURCE_IDENTITY", "data_catalog", "backup_service",
+                       "backup_001", "SUCCESS",
+                       "Data catalog linked backup_001 to a@b.com and user_01.")
+    ob = _obs(ObservationKind.FIELD_VALUE, "backup_001", "backup_service",
+              restore_allowed="true")
+    recon = TemporalReconstructor(_scoped_index([ob], [link]))
+    tl = recon._build_timeline("backup_001", AUDIT)
+    assert recon.subject_grounded("backup_001", tl, IDENT, AUDIT)
+
+
+def test_subject_grounded_rejects_other_users_link_activity():
+    link = ActivityRow("activity_link", datetime(2026, 8, 1, tzinfo=timezone.utc),
+                       "LINK_RESOURCE_IDENTITY", "data_catalog", "backup_service",
+                       "backup_001", "SUCCESS",
+                       "Data catalog linked backup_001 to other@z.com and user_99.")
+    ob = _obs(ObservationKind.FIELD_VALUE, "backup_001", "backup_service",
+              restore_allowed="true")
+    recon = TemporalReconstructor(_scoped_index([ob], [link]))
+    tl = recon._build_timeline("backup_001", AUDIT)
+    assert not recon.subject_grounded("backup_001", tl, IDENT, AUDIT)
+
+
+def test_subject_grounded_ignores_post_audit_evidence():
+    ob = _obs(ObservationKind.RECORD_PRESENT, "account_001", "account_service",
+              captured=datetime(2026, 9, 20, tzinfo=timezone.utc), email="a@b.com")
+    recon = TemporalReconstructor(_scoped_index([ob]))
+    tl = recon._build_timeline("account_001", AUDIT)
+    assert not recon.subject_grounded("account_001", tl, IDENT, AUDIT)
