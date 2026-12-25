@@ -132,6 +132,32 @@ def build_graph(deps: WorkflowDeps):
             if state.get("authorizes_deletion") is None and \
                     judgement.authorizes_deletion is not None:
                 update["authorizes_deletion"] = judgement.authorizes_deletion
+            # The tool loop may uncover a resource absent from the initial
+            # identity cluster. Admit it only when the temporal reconstructor
+            # can ground it in eligible evidence; never trust an LLM-only ID.
+            rec = state["rec"]
+            evaluations = dict(state["evaluations"])
+            added = []
+            for resource_judgement in judgement.resource_judgements:
+                rid = resource_judgement.resource_id
+                if rid in rec.timelines:
+                    continue
+                timeline = deps.reconstructor._build_timeline(rid, req.audit_at)
+                if timeline is None or not (timeline.observations or timeline.mentions):
+                    continue
+                rec.timelines[rid] = timeline
+                evaluations[rid] = deps.engine.evaluate(
+                    rid, timeline.system_id, timeline.category, timeline.state,
+                    timeline.exposed_fields,
+                    treatment_hint=timeline.treatment_hint,
+                    fields=(timeline.latest_observation.fields
+                            if timeline.latest_observation else {}),
+                    audit_at=req.audit_at)
+                added.append(rid)
+            if added:
+                diags["tool_discovered_resources"] = sorted(added)
+                update["rec"] = rec
+                update["evaluations"] = evaluations
             return update
         except LLMProviderError as exc:
             log.warning("%s: investigation failed: %s", req.case_id, exc)
