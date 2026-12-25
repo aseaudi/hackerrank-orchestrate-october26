@@ -78,7 +78,7 @@ def build_graph(deps: WorkflowDeps):
         from ..identity.resolver import IdentityResolver
         req: DeletionRequest = state["request"]
         resolver = IdentityResolver(deps.index)
-        identity = resolver.resolve(req.email)
+        identity = resolver.resolve(req.email, audit_at=req.audit_at)
         diags = dict(state.get("diagnostics", {}))
         diags["identity"] = {
             "user_id": identity.user_id, "how": identity.resolution_how,

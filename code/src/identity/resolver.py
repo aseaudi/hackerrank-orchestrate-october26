@@ -6,6 +6,7 @@ Nothing is merged on superficial similarity.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Optional
 
 from ..ingestion.index import EvidenceIndex
@@ -23,13 +24,15 @@ class IdentityResolver:
         for ch in index.identity_changes:
             self._changes_by_user.setdefault(ch.user_id, []).append(ch)
 
-    def resolve(self, email: str) -> ResolvedIdentity:
+    def resolve(self, email: str, audit_at: Optional[datetime] = None) -> ResolvedIdentity:
         email_l = norm_email(email)
         uid = self._email_to_user.get(email_l)
         how = "current"
         if uid is None:
             # historical email (old or new value in the audit log)
             for ch in self.index.identity_changes:
+                if audit_at is not None and ch.event_time > audit_at:
+                    continue
                 if norm_email(ch.old_value) == email_l or norm_email(ch.new_value) == email_l:
                     uid = ch.user_id
                     how = "historical"
@@ -38,7 +41,9 @@ class IdentityResolver:
             return ResolvedIdentity(user_id="", resolution_how="unresolved",
                                     historical_emails=[email_l])
         row = self.index.identities[uid]
-        changes = sorted(self._changes_by_user.get(uid, []), key=lambda c: c.event_time)
+        changes = [ch for ch in self._changes_by_user.get(uid, [])
+                   if audit_at is None or ch.event_time <= audit_at]
+        changes.sort(key=lambda c: c.event_time)
         hist_emails: list[str] = []
         hist_phones: list[str] = []
         hist_hashes: list[str] = []

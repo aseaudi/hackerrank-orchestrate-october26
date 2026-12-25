@@ -164,7 +164,7 @@ def _dry_run(index: EvidenceIndex, requests, args) -> int:
     stats = {"resolved": 0, "unresolved": 0, "empty_cluster": 0, "violations": 0,
              "clusters": 0}
     for req in selected:
-        ident = resolver.resolve(req.email)
+        ident = resolver.resolve(req.email, audit_at=req.audit_at)
         if ident.user_id:
             stats["resolved"] += 1
         else:

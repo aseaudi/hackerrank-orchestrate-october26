@@ -193,7 +193,7 @@ class TemporalReconstructor:
                     f"({ob.evidence_id}); excluded from state.")
 
         # LINK activities are identity facts (ownership), used regardless of timing
-        link_acts = [a for a in self.index.activities_for_identifiers(idents)
+        link_acts = [a for a in self.index.activities_for_identifiers(idents, before=audit_at)
                      if a.event_type == "LINK_RESOURCE_IDENTITY"]
         link_resources = {a.resource_id for a in link_acts if a.resource_id}
 

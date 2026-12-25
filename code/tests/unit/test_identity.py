@@ -72,3 +72,11 @@ def test_all_identifiers_include_history(resolver):
     assert "ccc" in ident.all_identifiers          # current hash lowercased
     assert "bbb" in ident.all_identifiers          # historical hash
     assert "user_01" in ident.all_identifiers
+
+
+def test_identity_history_respects_audit_cutoff(resolver):
+    ident = resolver.resolve("final@x.com", audit_at=datetime(2025, 2, 1, tzinfo=timezone.utc))
+    assert "old@x.com" in ident.historical_emails
+    assert "new@x.com" in ident.historical_emails
+    assert ident.historical_phones == []
+    assert ident.historical_email_hashes == []
