@@ -143,23 +143,17 @@ class PolicyEngine:
                                   satisfied=True, verify_op="VERIFY_RESTORE_BLOCKED",
                                   rationale="archive retained; restore access blocked")
             if state == ResourceState.PRESENT:
-                # archive exists but restore policy unknown -> treat as risk-unknown
+                # Archive existence alone does not prove restore access.
                 return Evaluation(resource_id, system_id, category, state, required,
-                                  satisfied=False,
-                                  violation=Violation(resource_id, system_id, category,
-                                                      *VIOLATION_OP[("RETAIN_RESTORE", "ACTIVE")],
-                                                      rationale="restore access not proven blocked"),
-                                  rationale="restore access unproven")
+                                  satisfied=False, violation=None,
+                                  rationale="restore access not established by eligible evidence")
             if state == ResourceState.ABSENT:
                 return Evaluation(resource_id, system_id, category, state, required,
                                   satisfied=True, verify_op=None,
                                   rationale="archive absent")
             return Evaluation(resource_id, system_id, category, state, required,
-                              satisfied=False,
-                              violation=Violation(resource_id, system_id, category,
-                                                  *VIOLATION_OP[("RETAIN_RESTORE", "ACTIVE")],
-                                                  rationale="backup state unknown"),
-                              rationale="unknown backup state")
+                              satisfied=False, violation=None,
+                              rationale="backup state not established by eligible evidence")
 
         required = rule.required_action if rule is not None else LIFECYCLE_ACTIONS.get(category)
         if hint_action and required in ("DELETE", "ANONYMIZE", "REDACT") \
@@ -206,10 +200,7 @@ class PolicyEngine:
                                   rationale="data flow disabled")
             return Evaluation(resource_id, system_id, category, state, required,
                               satisfied=False,
-                              violation=Violation(resource_id, system_id, category,
-                                                  "REPORT_ACTIVE_DATA_FLOW", "DISABLE_DATA_FLOW",
-                                                  "VERIFY_DATA_FLOW_DISABLED",
-                                                  rationale="data flow state unknown"),
+                              violation=None,
                               rationale="unknown flow state")
 
         # DELETE / REDACT / ANONYMIZE

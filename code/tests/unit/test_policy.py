@@ -103,6 +103,18 @@ def test_data_flow_active_is_violation(engine):
     assert off.satisfied and off.verify_op == "VERIFY_DATA_FLOW_DISABLED"
 
 
+def test_unknown_flow_and_backup_are_coverage_gaps(engine):
+    flow = engine.evaluate("data_flow_1", "integration_service", "DATA_FLOW",
+                           ResourceState.UNKNOWN, [])
+    backup = engine.evaluate("backup_1", "backup_service", "BACKUP_ARCHIVE",
+                             ResourceState.UNKNOWN, [])
+    present_backup = engine.evaluate("backup_1", "backup_service", "BACKUP_ARCHIVE",
+                                    ResourceState.PRESENT, [])
+    assert not flow.satisfied and flow.violation is None
+    assert not backup.satisfied and backup.violation is None
+    assert not present_backup.satisfied and present_backup.violation is None
+
+
 def test_unknown_state_is_not_a_violation(engine):
     ev = engine.evaluate("account_001", "account_service", "USER_PROFILE",
                          ResourceState.UNKNOWN, [])
