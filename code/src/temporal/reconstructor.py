@@ -347,16 +347,10 @@ class TemporalReconstructor:
             if hints:
                 from collections import Counter
                 tl.treatment_hint = Counter(hints).most_common(1)[0][0]
-            deletes = [a for a in acts if a.event_type == "DELETE_RECORD"
-                       and a.reported_result == "SUCCESS"]
-            if deletes:
-                tl.state = ResourceState.ABSENT
-                tl.notes.append(
-                    f"state derived from deletion-worker activity claim "
-                    f"({deletes[-1].activity_id} DELETE_RECORD SUCCESS); "
-                    f"no eligible observation")
-            else:
-                tl.notes.append("no eligible evidence observations; activity claims only")
+            # Activity results are claims, not observations of the resulting state.
+            # In particular, DELETE_RECORD SUCCESS must not establish ABSENT: a
+            # replica, log, export, or backup may still contain the record.
+            tl.notes.append("no eligible evidence observations; activity claims only")
             return tl
         # system_id is derived from the resource family (output contract), not from
         # whichever observation happened to mention the resource first
@@ -398,18 +392,9 @@ class TemporalReconstructor:
                 tl.conflict = True
                 tl.notes.append("observations disagree across captures; latest eligible wins")
         else:
-            # no eligible structured observation: fall back to the deletion-worker
-            # activity claim when it is the only signal (clearly noted, low confidence)
-            deletes = [a for a in tl.activities
-                       if a.event_type == "DELETE_RECORD" and a.reported_result == "SUCCESS"]
-            if deletes:
-                tl.state = ResourceState.ABSENT
-                tl.notes.append(
-                    f"state derived from deletion-worker activity claim "
-                    f"({deletes[-1].activity_id} DELETE_RECORD SUCCESS); "
-                    f"no eligible observation")
-            else:
-                tl.notes.append("only mentions available; state not directly observed")
+            # No eligible structured observation: mentions and activity results
+            # provide context only, never a resulting resource state.
+            tl.notes.append("only mentions available; state not directly observed")
         return tl
 
     def _category_for(self, eligible: list[Observation], system: str,

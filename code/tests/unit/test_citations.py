@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from src.ingestion.index import EvidenceIndex
+from src.ingestion.index import ActivityRow, EvidenceIndex
 from src.ingestion.readers import EvidenceFile, Observation, ObservationKind, Extractor
 from src.planning.citations import CitationResolver
 
@@ -16,6 +16,9 @@ class FakeIndex:
     def __init__(self, files, observations):
         self.evidence_files = {f.file_id: f for f in files}
         self.observations = observations
+
+    def activities_for_resource(self, resource_id, before=None):
+        return []
 
 
 def _file(fid, captured, origin, ):
@@ -90,3 +93,20 @@ def test_never_cites_after_audit():
     r = _resolver(files, obs)
     fid, how = r.resolve("account_001", "account_service", AUDIT)
     assert fid is None and how == "none"
+
+
+def test_delete_success_claim_is_not_an_activity_citation():
+    r = _resolver([], [])
+    r.index.activities_for_resource = lambda resource_id, before=None: [
+        ActivityRow(
+            activity_id="activity_delete_01",
+            event_time=datetime(2026, 9, 1, tzinfo=timezone.utc),
+            event_type="DELETE_RECORD",
+            source_system="deletion_worker",
+            target_system="account_service",
+            resource_id="account_001",
+            reported_result="SUCCESS",
+            details="claimed deleted",
+        )
+    ]
+    assert r.resolve_activity_fallback("account_001", AUDIT) is None

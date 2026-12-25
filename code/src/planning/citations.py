@@ -119,12 +119,19 @@ class CitationResolver:
     def resolve_activity_fallback(self, resource_id: str,
                                   audit_at: datetime) -> Optional[str]:
         """Latest eligible activity touching the resource (contract permits citing
-        activity_id). Used when no evidence file observes the resource."""
+        activity_id). Used when no evidence file observes the resource.
+
+        DELETE_RECORD SUCCESS is deliberately excluded: it is a workflow claim,
+        not evidence that the resulting record is absent.
+        """
         best: Optional[tuple[datetime, str]] = None
         for act in getattr(self.index, "activities_for_resource", lambda *a, **k: [])(
                 resource_id, before=audit_at):
             ts = getattr(act, "event_time", None)
             if ts is None or ts > audit_at:
+                continue
+            if (getattr(act, "event_type", "") == "DELETE_RECORD" and
+                    getattr(act, "reported_result", "") == "SUCCESS"):
                 continue
             if best is None or ts > best[0]:
                 best = (ts, act.activity_id)
