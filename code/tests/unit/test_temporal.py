@@ -56,6 +56,13 @@ def test_family_and_system():
     assert system_of_resource("tombstone_4") == "identity_service"
 
 
+def test_resource_family_categories_cover_secondary_systems():
+    recon = _recon([])
+    assert recon._category_for([], "support_platform", "object_19") == "SUPPORT_ATTACHMENT"
+    assert recon._category_for([], "account_service", "cache_19") == "CACHE_ENTRY"
+    assert recon._category_for([], "notification_service", "email_delivery_19") == "EMAIL_DELIVERY_LOG"
+
+
 def test_account_404_is_absent():
     r = _recon([_obs(ObservationKind.RECORD_ABSENT, "account_001", "account_service",
                      rows=0, http_status="404")])

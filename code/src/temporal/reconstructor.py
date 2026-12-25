@@ -81,6 +81,12 @@ CATEGORY_BY_SYSTEM = {
     "marketing_platform": "MARKETING_PROFILE",
 }
 
+CATEGORY_BY_FAMILY = {
+    "object": "SUPPORT_ATTACHMENT",
+    "cache": "CACHE_ENTRY",
+    "email_delivery": "EMAIL_DELIVERY_LOG",
+}
+
 IDENTITY_FIELDS_BY_CATEGORY = {
     "USER_PROFILE": ("full_name", "email", "phone", "email_hash", "p_full_name", "p_email",
                      "p_phone", "p_email_hash"),
@@ -440,7 +446,8 @@ class TemporalReconstructor:
                 return "ACCOUNT_TOMBSTONE"
             if ob.fields.get("file_name") or ob.fields.get("attachment"):
                 return "SUPPORT_ATTACHMENT"
-        return CATEGORY_BY_SYSTEM.get(system, family_of(resource_id) or "UNKNOWN")
+        family = family_of(resource_id)
+        return CATEGORY_BY_FAMILY.get(family, CATEGORY_BY_SYSTEM.get(system, family or "UNKNOWN"))
 
     # ------------------------------------------------------------------ state derivation
 

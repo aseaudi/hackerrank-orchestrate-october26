@@ -47,7 +47,8 @@ EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 PHONE_RE = re.compile(r"\+\d[\d\s\-().]{6,}\d")
 USER_RE = re.compile(r"\buser_\d+\b")
 RES_RE = re.compile(
-    r"\b(account|search|support|export|backup|data_flow|analytics|audit_record|tombstone|marketing)_\d+\b"
+    r"\b(account|search|support|export|backup|data_flow|analytics|audit_record|tombstone|"
+    r"marketing|cache|email_delivery|object)_\d+\b"
 )
 
 def norm_email(v: str) -> str:

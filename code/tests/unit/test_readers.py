@@ -8,7 +8,7 @@ import pytest
 
 from src.ingestion.readers import (EvidenceFile, ObservationKind, parse_ts,
                                    read_json_file, read_log_file, read_sql_file,
-                                   read_txt_file, _extract_kv)
+                                   read_txt_file, identifiers_in_text, _extract_kv)
 from src.llm.client import _extract_json as client_extract_json
 
 
@@ -22,6 +22,11 @@ def test_parse_ts():
     assert parse_ts("2026-05-01T12:00:00+02:00") == datetime(2026, 5, 1, 10, tzinfo=timezone.utc)
     assert parse_ts(None) is None
     assert parse_ts("garbage") is None
+
+
+def test_identifier_extraction_includes_secondary_resource_families():
+    found = identifiers_in_text("cache_1 object_2 email_delivery_3")['resources']
+    assert found == {"cache_1", "object_2", "email_delivery_3"}
 
 
 def test_sql_reader_inventory_style(tmp_path):

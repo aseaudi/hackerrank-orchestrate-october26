@@ -145,7 +145,8 @@ class EvidenceIndex:
                 keys.append(("em", low))
             elif low.startswith("user_"):
                 keys.append(("us", low))
-            elif re.fullmatch(r"(account|search|support|export|backup|data_flow|analytics|audit_record|tombstone|marketing)_\d+", low):
+            elif re.fullmatch(r"(account|search|support|export|backup|data_flow|analytics|audit_record|"
+                              r"tombstone|marketing|cache|email_delivery|object)_\d+", low):
                 keys.append(("res", low))
             elif re.fullmatch(r"[0-9a-f]{32,}", low):
                 keys.append(("hs", low))
