@@ -1,0 +1,35 @@
+{
+  "generated_at": "2026-12-25T13:42:04.814961+00:00",
+  "custom": {
+    "mode": "custom",
+    "cases": [
+      {
+        "id": "CUSTOM-01",
+        "title": "historical email + hash-only analytics ghost",
+        "expected": "INCOMPLETE; finding REPORT_EXPOSED_PII on hash-linked analytics; ANONYMIZE_RECORD remediation"
+      },
+      {
+        "id": "CUSTOM-02",
+        "title": "restore risk only; backup retained",
+        "expected": "INCOMPLETE; REPORT_RESTORE_RISK + BLOCK_RESTORE; no backup deletion"
+      },
+      {
+        "id": "CUSTOM-03",
+        "title": "fully compliant deletion (6 resources)",
+        "expected": "COMPLETE; six verification steps incl. tombstone REDACTED and flow DISABLED / restore BLOCKED"
+      },
+      {
+        "id": "CUSTOM-04",
+        "title": "marketing opt-out (non-deletion)",
+        "expected": "NOT_APPLICABLE with empty steps"
+      },
+      {
+        "id": "CUSTOM-05",
+        "title": "replication drift: primary deleted, replica ghost",
+        "expected": "INCOMPLETE; observation overrides DELETE claim"
+      }
+    ],
+    "returncode": 0,
+    "summary": "9 passed in 0.10s"
+  }
+}

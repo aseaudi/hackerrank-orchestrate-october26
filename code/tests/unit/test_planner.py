@@ -1,0 +1,179 @@
+"""Unit tests for the deterministic step planner: ordering, gating, serialization shape."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+
+from src.agents.investigator import InvestigationJudgement, ResourceJudgement
+from src.models import (DeletionRequest, Phase, ResourceState, ResolvedIdentity,
+                        Step)
+from src.policies.engine import PolicyEngine, DeletionRule
+from src.planning.citations import CitationResolver
+from src.planning.planner import StepPlanner
+from src.temporal.reconstructor import ResourceTimeline
+
+AUDIT = datetime(2026, 9, 15, 12, 0, tzinfo=timezone.utc)
+RULES = [
+    DeletionRule(rule_id="rule_01", data_category="USER_PROFILE", condition="Always", required_action="DELETE"),
+    DeletionRule(rule_id="rule_03", data_category="SEARCH_INDEX_ENTRY", condition="Always", required_action="DELETE"),
+    DeletionRule(rule_id="rule_07", data_category="ANALYTICS_PROFILE", condition="attributable", required_action="ANONYMIZE"),
+    DeletionRule(rule_id="rule_12", data_category="SECURITY_AUDIT_LOG", condition="retention", required_action="RETAIN"),
+]
+
+
+class FakeEngine(PolicyEngine):
+    pass
+
+
+class FakeCitations:
+    def resolve(self, rid, system, audit):
+        return (f"evidence_{rid}", "observed")
+
+
+def _req():
+    return DeletionRequest(case_id="case_x", email="a@b.com", requested_at=AUDIT,
+                           reported_status="COMPLETE", reported_at=AUDIT, audit_at=AUDIT,
+                           request_text="delete my account")
+
+
+def _identity():
+    return ResolvedIdentity(user_id="user_01", all_identifiers=["a@b.com", "user_01"])
+
+
+def _timeline(rid, system, category, state, exposed=None):
+    tl = ResourceTimeline(resource_id=rid, system_id=system, category=category,
+                          state=state, exposed_fields=exposed or [])
+    return tl
+
+
+@pytest.fixture
+def planner():
+    engine = PolicyEngine(RULES)
+    return StepPlanner(engine, FakeCitations())
+
+
+def _rec(timelines):
+    class R:
+        pass
+    r = R()
+    r.timelines = timelines
+    r.expansion_notes = []
+    return r
+
+
+def test_ordering_follows_contract(planner):
+    tls = {
+        "search_001": _timeline("search_001", "search_service", "SEARCH_INDEX_ENTRY",
+                                ResourceState.PRESENT, ["email"]),
+        "analytics_1": _timeline("analytics_1", "analytics_platform", "ANALYTICS_PROFILE",
+                                 ResourceState.PRESENT, ["email"]),
+        "data_flow_1": _timeline("data_flow_1", "integration_service", "DATA_FLOW",
+                                 ResourceState.ACTIVE),
+        "account_001": _timeline("account_001", "account_service", "USER_PROFILE",
+                                 ResourceState.ABSENT),
+        "audit_record_1": _timeline("audit_record_1", "security_service",
+                                    "SECURITY_AUDIT_LOG", ResourceState.PRESENT),
+    }
+    evaluations = {}
+    engine = planner.engine
+    for rid, tl in tls.items():
+        evaluations[rid] = engine.evaluate(rid, tl.system_id, tl.category, tl.state,
+                                           tl.exposed_fields)
+    rec = _rec(tls)
+    plan = planner.plan(_req(), _identity(), rec, evaluations, None)
+    assert plan.status == "INCOMPLETE"
+    phases = [s.phase for s in plan.steps]
+    # phase order
+    assert phases == sorted(phases, key=lambda p: {"FINDING": 0, "REMEDIATION": 1,
+                                                   "VERIFICATION": 2}[p.value])
+    # numbering consecutive from 1
+    assert [s.step_no for s in plan.steps] == list(range(1, len(plan.steps) + 1))
+    findings = [s for s in plan.steps if s.phase == Phase.FINDING]
+    # finding operation order: REMAINING(0) < EXPOSED_PII(1) < ACTIVE_FLOW(2)
+    ops = [s.operation for s in findings]
+    assert ops == ["REPORT_REMAINING_RECORD", "REPORT_EXPOSED_PII",
+                   "REPORT_ACTIVE_DATA_FLOW"]
+    # within same operation, system_id ascending
+    # (only one EXPOSED_PII here) — check remediation order: DISABLE < DELETE < ANONYMIZE
+    rems = [s.operation for s in plan.steps if s.phase == Phase.REMEDIATION]
+    assert rems == ["DISABLE_DATA_FLOW", "DELETE_RECORD", "ANONYMIZE_RECORD"]
+    # verification order per contract: ABSENT(0) < PRESENT(1) < ANONYMIZED(3) < DISABLED(4)
+    vers = [s.operation for s in plan.steps if s.phase == Phase.VERIFICATION]
+    assert vers == ["VERIFY_RECORD_ABSENT", "VERIFY_RECORD_ABSENT",
+                    "VERIFY_RECORD_PRESENT", "VERIFY_RECORD_ANONYMIZED",
+                    "VERIFY_DATA_FLOW_DISABLED"]
+
+
+def test_compliant_case_is_complete_with_citations(planner):
+    tls = {
+        "account_001": _timeline("account_001", "account_service", "USER_PROFILE",
+                                 ResourceState.ABSENT),
+        "audit_record_1": _timeline("audit_record_1", "security_service",
+                                    "SECURITY_AUDIT_LOG", ResourceState.PRESENT),
+    }
+    evaluations = {rid: planner.engine.evaluate(rid, tl.system_id, tl.category, tl.state,
+                                                tl.exposed_fields)
+                   for rid, tl in tls.items()}
+    rec = _rec(tls)
+    judgement = InvestigationJudgement(status="COMPLETE", status_rationale="ok")
+    plan = planner.plan(_req(), _identity(), rec, evaluations, judgement)
+    assert plan.status == "COMPLETE"
+    assert all(s.phase == Phase.VERIFICATION for s in plan.steps)
+    assert all(s.evidence_id for s in plan.steps)  # COMPLETE verifications cite evidence
+
+
+def test_llm_cannot_force_complete_over_violation(planner):
+    tls = {
+        "search_001": _timeline("search_001", "search_service", "SEARCH_INDEX_ENTRY",
+                                ResourceState.PRESENT, ["email"]),
+    }
+    evaluations = {rid: planner.engine.evaluate(rid, tl.system_id, tl.category, tl.state,
+                                                tl.exposed_fields)
+                   for rid, tl in tls.items()}
+    rec = _rec(tls)
+    judgement = InvestigationJudgement(status="COMPLETE", status_rationale="trust me")
+    plan = planner.plan(_req(), _identity(), rec, evaluations, judgement)
+    assert plan.status == "INCOMPLETE"
+    assert any("forced INCOMPLETE" in d for d in plan.discrepancies)
+
+
+def test_incomplete_steps_have_empty_evidence_for_remediation(planner):
+    tls = {
+        "search_001": _timeline("search_001", "search_service", "SEARCH_INDEX_ENTRY",
+                                ResourceState.PRESENT, ["email"]),
+        "account_001": _timeline("account_001", "account_service", "USER_PROFILE",
+                                 ResourceState.ABSENT),
+    }
+    evaluations = {rid: planner.engine.evaluate(rid, tl.system_id, tl.category, tl.state,
+                                                tl.exposed_fields)
+                   for rid, tl in tls.items()}
+    rec = _rec(tls)
+    judgement = InvestigationJudgement(status="INCOMPLETE", status_rationale="x")
+    plan = planner.plan(_req(), _identity(), rec, evaluations, judgement)
+    for s in plan.steps:
+        if s.phase == Phase.FINDING:
+            assert s.evidence_id  # findings cite evidence
+        else:
+            assert s.evidence_id == ""  # remediation/future verification do not
+
+
+def test_treatment_override_selects_ops(planner):
+    tls = {
+        "support_001": _timeline("support_001", "support_platform", "SUPPORT_MESSAGE",
+                                 ResourceState.UNKNOWN),
+    }
+    evaluations = {rid: planner.engine.evaluate(rid, tl.system_id, tl.category, tl.state,
+                                                tl.exposed_fields)
+                   for rid, tl in tls.items()}
+    rec = _rec(tls)
+    judgement = InvestigationJudgement(
+        status="INCOMPLETE", status_rationale="attachment remains",
+        resource_judgements=[ResourceJudgement(
+            resource_id="support_001", state="PRESENT", violated=True,
+            treatment="DELETE", rationale="customer form attachment, belongs only to subject")])
+    plan = planner.plan(_req(), _identity(), rec, evaluations, judgement)
+    findings = [s for s in plan.steps if s.phase == Phase.FINDING]
+    rems = [s for s in plan.steps if s.phase == Phase.REMEDIATION]
+    assert findings[0].operation == "REPORT_REMAINING_RECORD"
+    assert rems[0].operation == "DELETE_RECORD"

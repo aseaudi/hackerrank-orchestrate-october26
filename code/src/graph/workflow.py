@@ -1,0 +1,247 @@
+"""LangGraph workflow: stateful, bounded, per-case investigation graph."""
+from __future__ import annotations
+
+import logging
+from typing import Any, Optional, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from ..agents.classifier import classify_request
+from ..agents.investigator import InvestigatorAgent, InvestigationJudgement
+from ..config import AppConfig
+from ..ingestion.index import EvidenceIndex
+from ..llm.client import LLMClient, LLMProviderError
+from ..models import (CaseResult, DeletionRequest, DeletionStatus, Phase, Step)
+from ..output.validator import validate_steps
+from ..policies.engine import PolicyEngine
+from ..planning.citations import CitationResolver
+from ..planning.planner import StepPlanner
+from ..temporal.reconstructor import TemporalReconstructor
+
+log = logging.getLogger("ghost.graph")
+
+
+class CaseGraphState(TypedDict, total=False):
+    request: DeletionRequest
+    identity: Any
+    classification: Any
+    authorizes_deletion: Optional[bool]
+    rec: Any
+    evaluations: dict
+    judgement: Optional[InvestigationJudgement]
+    plan: Any
+    status: str
+    steps: list
+    errors: list
+    diagnostics: dict
+    retry_count: int
+    result: Any
+
+
+class WorkflowDeps:
+    def __init__(self, index: EvidenceIndex, client: LLMClient, config: AppConfig):
+        self.index = index
+        self.client = client
+        self.config = config
+        self.engine = PolicyEngine(index.load_rules())
+        self.citations = CitationResolver(index)
+        self.planner = StepPlanner(self.engine, self.citations)
+        self.reconstructor = TemporalReconstructor(index)
+        self.investigator = InvestigatorAgent(client, index, self.engine)
+
+
+def build_graph(deps: WorkflowDeps):
+    cfg = deps.config
+
+    def load_case(state: CaseGraphState) -> CaseGraphState:
+        return {"errors": [], "diagnostics": {}, "retry_count": 0}
+
+    def classify_request_node(state: CaseGraphState) -> CaseGraphState:
+        req: DeletionRequest = state["request"]
+        try:
+            cls = classify_request(deps.client, req, cfg.llm.fast_model, req.case_id)
+            return {"classification": cls, "authorizes_deletion": cls.authorizes_deletion}
+        except LLMProviderError as exc:
+            log.warning("%s: classification failed: %s", req.case_id, exc)
+            # fail explicitly: do not fabricate applicability
+            return {"errors": state.get("errors", []) + [f"classification_failed: {exc}"],
+                    "authorizes_deletion": None}
+
+    def route_after_classify(state: CaseGraphState) -> str:
+        if state.get("authorizes_deletion") is False:
+            return "finalize_not_applicable"
+        # None (classification failed) continues: the investigator re-assesses
+        # applicability from the request text; failure is recorded either way.
+        return "resolve_identity"
+
+    def resolve_identity_node(state: CaseGraphState) -> CaseGraphState:
+        from ..identity.resolver import IdentityResolver
+        req: DeletionRequest = state["request"]
+        resolver = IdentityResolver(deps.index)
+        identity = resolver.resolve(req.email)
+        diags = dict(state.get("diagnostics", {}))
+        diags["identity"] = {
+            "user_id": identity.user_id, "how": identity.resolution_how,
+            "historical_emails": identity.historical_emails,
+        }
+        if not identity.user_id:
+            return {"identity": identity, "diagnostics": diags,
+                    "errors": state.get("errors", []) + ["identity_unresolved"]}
+        return {"identity": identity, "diagnostics": diags}
+
+    def gather_evidence_node(state: CaseGraphState) -> CaseGraphState:
+        req: DeletionRequest = state["request"]
+        rec = deps.reconstructor.discover_cluster(state["identity"], req.audit_at)
+        diags = dict(state.get("diagnostics", {}))
+        diags["cluster"] = sorted(rec.timelines.keys())
+        diags["expansion_notes"] = rec.expansion_notes
+        return {"rec": rec, "diagnostics": diags}
+
+    def evaluate_policy_node(state: CaseGraphState) -> CaseGraphState:
+        rec = state["rec"]
+        evaluations = {}
+        for rid, tl in rec.timelines.items():
+            evaluations[rid] = deps.engine.evaluate(
+                rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
+                treatment_hint=tl.treatment_hint)
+        diags = dict(state.get("diagnostics", {}))
+        diags["policy"] = {rid: {"category": tl.category, "state": tl.state.value,
+                                 "hint": tl.treatment_hint,
+                                 "satisfied": ev.satisfied,
+                                 "violation": (ev.violation.finding_op if ev.violation else None)}
+                           for rid, (tl, ev) in
+                           ((rid, (rec.timelines[rid], evaluations[rid]))
+                            for rid in rec.timelines)}
+        return {"evaluations": evaluations, "diagnostics": diags}
+
+    def investigate_node(state: CaseGraphState) -> CaseGraphState:
+        req: DeletionRequest = state["request"]
+        update: CaseGraphState = {"errors": state.get("errors", [])}
+        try:
+            judgement, tool_log = deps.investigator.investigate(
+                req, state["identity"], state["rec"], state["evaluations"],
+                deps.index.load_rules(), cfg.llm.effective_judge_model)
+            diags = dict(state.get("diagnostics", {}))
+            diags["investigator_tools"] = tool_log
+            diags["llm_status"] = judgement.status
+            diags["llm_concerns"] = judgement.coverage_concerns
+            update["judgement"] = judgement
+            update["diagnostics"] = diags
+            if state.get("authorizes_deletion") is None and \
+                    judgement.authorizes_deletion is not None:
+                update["authorizes_deletion"] = judgement.authorizes_deletion
+            return update
+        except LLMProviderError as exc:
+            log.warning("%s: investigation failed: %s", req.case_id, exc)
+            update["judgement"] = None
+            update["errors"] = update["errors"] + [f"investigation_failed: {exc}"]
+            return update
+
+    def route_after_investigate(state: CaseGraphState) -> str:
+        if state.get("authorizes_deletion") is False:
+            return "finalize_not_applicable"
+        if state.get("judgement") is None and state.get("authorizes_deletion") is None:
+            return "fail_case"
+        return "plan_steps"
+
+    def plan_steps_node(state: CaseGraphState) -> CaseGraphState:
+        req: DeletionRequest = state["request"]
+        plan = deps.planner.plan(req, state["identity"], state["rec"],
+                                 state["evaluations"], state.get("judgement"))
+        diags = dict(state.get("diagnostics", {}))
+        diags["discrepancies"] = plan.discrepancies
+        diags["coverage_concerns"] = plan.coverage_concerns
+        return {"plan": plan, "status": plan.status, "steps": plan.steps,
+                "diagnostics": diags}
+
+    def validate_case_node(state: CaseGraphState) -> CaseGraphState:
+        req: DeletionRequest = state["request"]
+        steps: list[Step] = state.get("steps", [])
+        problems = validate_steps(state["status"], steps, req, deps.index)
+        if problems:
+            return {"errors": state.get("errors", []) + [f"validation: {p}" for p in problems],
+                    "retry_count": state.get("retry_count", 0) + 1}
+        return {}
+
+    def route_after_validate(state: CaseGraphState) -> str:
+        errors = state.get("errors", [])
+        if any(e.startswith("validation:") for e in errors) and \
+                state.get("retry_count", 0) <= 1 and state.get("judgement") is not None:
+            return "reinvestigate"
+        return "finalize"
+
+    def finalize_node(state: CaseGraphState) -> CaseGraphState:
+        req: DeletionRequest = state["request"]
+        status = state.get("status", "INCOMPLETE")
+        steps: list[Step] = state.get("steps", [])
+        errors = state.get("errors", [])
+        result = CaseResult(
+            case_id=req.case_id,
+            deletion_status=DeletionStatus(status),
+            steps=steps,
+            error="; ".join(errors) if errors else None,
+        )
+        return {"result": result}  # type: ignore[typeddict-item]
+
+    def finalize_not_applicable(state: CaseGraphState) -> CaseGraphState:
+        req: DeletionRequest = state["request"]
+        result = CaseResult(case_id=req.case_id, deletion_status=DeletionStatus.NOT_APPLICABLE,
+                            steps=[], error=None)
+        return {"result": result}  # type: ignore[typeddict-item]
+
+    def fail_case(state: CaseGraphState) -> CaseGraphState:
+        """Explicit failure path: no fabricated determination."""
+        req: DeletionRequest = state["request"]
+        errors = state.get("errors", []) or ["investigation_failed"]
+        result = CaseResult(case_id=req.case_id, deletion_status=DeletionStatus.INCOMPLETE,
+                            steps=[], error="; ".join(errors))
+        return {"result": result}  # type: ignore[typeddict-item]
+
+    g = StateGraph(CaseGraphState)
+    g.add_node("load_case", load_case)
+    g.add_node("classify_request", classify_request_node)
+    g.add_node("resolve_identity", resolve_identity_node)
+    g.add_node("gather_evidence", gather_evidence_node)
+    g.add_node("evaluate_policy", evaluate_policy_node)
+    g.add_node("investigate", investigate_node)
+    g.add_node("plan_steps", plan_steps_node)
+    g.add_node("validate_case", validate_case_node)
+    g.add_node("finalize", finalize_node)
+    g.add_node("finalize_not_applicable", finalize_not_applicable)
+    g.add_node("fail_case", fail_case)
+
+    g.add_edge(START, "load_case")
+    g.add_edge("load_case", "classify_request")
+    g.add_conditional_edges("classify_request", route_after_classify, {
+        "finalize_not_applicable": "finalize_not_applicable",
+        "fail_case": "fail_case",
+        "resolve_identity": "resolve_identity",
+    })
+    g.add_edge("resolve_identity", "gather_evidence")
+    g.add_edge("gather_evidence", "evaluate_policy")
+    g.add_edge("evaluate_policy", "investigate")
+    g.add_conditional_edges("investigate", route_after_investigate, {
+        "finalize_not_applicable": "finalize_not_applicable",
+        "fail_case": "fail_case",
+        "plan_steps": "plan_steps",
+    })
+    g.add_edge("plan_steps", "validate_case")
+    g.add_conditional_edges("validate_case", route_after_validate, {
+        "reinvestigate": "investigate",
+        "finalize": "finalize",
+    })
+    g.add_edge("finalize", END)
+    g.add_edge("finalize_not_applicable", END)
+    g.add_edge("fail_case", END)
+    return g.compile()
+
+
+def run_case(graph, deps: WorkflowDeps, req: DeletionRequest) -> tuple[CaseResult, dict]:
+    initial: CaseGraphState = {"request": req}
+    final = graph.invoke(initial)
+    result: Optional[CaseResult] = final.get("result")  # type: ignore[typeddict-item]
+    diagnostics = final.get("diagnostics", {}) or {}
+    if result is None:  # pragma: no cover — graph contract violation
+        return (CaseResult(case_id=req.case_id, deletion_status=DeletionStatus.INCOMPLETE,
+                           steps=[], error="graph produced no result"), diagnostics)
+    return result, diagnostics

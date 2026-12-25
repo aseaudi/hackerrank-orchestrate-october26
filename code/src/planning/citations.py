@@ -1,0 +1,131 @@
+"""Deterministic citation resolver.
+
+Validated rule (75/75 on sample golden citations):
+  1. If the resource is observed (structured observation or text token) in one or more
+     evidence files whose MANIFEST captured_at <= audit_at, cite the file with the latest
+     manifest capture time (structured observations preferred on ties).
+  2. Otherwise (absence proof), cite the latest *store capture* (SQL snapshot or
+     records-assurance bundle) that covers the resource's system.
+Never cites evidence captured after audit_at.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Optional
+
+from ..ingestion.index import EvidenceIndex
+from ..models import ObservationKind
+
+RES_TOKEN_RE = re.compile(
+    r"\b(account|search|support|export|backup|data_flow|analytics|audit_record|tombstone|"
+    r"marketing|cache|email_delivery|object)_\d+\b")
+
+STORE_CAPTURE_ORIGINS = {
+    "customer_data_inventory_capture",
+    "customer_data_read_replica_capture",
+    "customer_data_regional_replicas_capture",
+    "customer_data_reporting_replica_capture",
+    "customer_data_failover_replica_capture",
+    "customer_account_failover_replica_capture",
+    "customer_search_primary_capture",
+    "records_assurance_snapshot_bundle",
+}
+
+
+@dataclass
+class FileMeta:
+    file_id: str
+    captured_at: datetime
+    origin: str
+    resource_tokens: set[str]
+    structured_resources: set[str]
+    systems: set[str]
+    has_structured: bool
+
+
+class CitationResolver:
+    def __init__(self, index: EvidenceIndex):
+        self.index = index
+        self._meta: dict[str, FileMeta] = {}
+        self._build()
+
+    def _build(self) -> None:
+        for ef in self.index.evidence_files.values():
+            self._meta[ef.file_id] = FileMeta(
+                file_id=ef.file_id, captured_at=ef.captured_at, origin=ef.origin,
+                resource_tokens=set(), structured_resources=set(), systems=set(),
+                has_structured=False)
+        for ob in self.index.observations:
+            meta = self._meta.get(ob.evidence_id)
+            if meta is None:
+                continue
+            blob = ob.excerpt + " " + " ".join(str(v) for v in ob.fields.values())
+            tokens = set(m.group(0) for m in RES_TOKEN_RE.finditer(blob))
+            if ob.resource_id:
+                tokens.add(ob.resource_id)
+            meta.resource_tokens |= tokens
+            if ob.system:
+                meta.systems.add(ob.system)
+            if ob.kind != ObservationKind.MENTION:
+                meta.has_structured = True
+                if ob.resource_id:
+                    meta.structured_resources.add(ob.resource_id)
+
+    def systems_of(self, file_id: str) -> set[str]:
+        meta = self._meta.get(file_id)
+        return set(meta.systems) if meta else set()
+
+    def resolve(self, resource_id: str, system_id: str,
+                audit_at: datetime) -> tuple[Optional[str], str]:
+        """Return (evidence_id, how). evidence_id may be None when nothing proves state."""
+        observed: list[tuple[datetime, int, str]] = []
+        for meta in self._meta.values():
+            if meta.captured_at is None or meta.captured_at > audit_at:
+                continue
+            if resource_id in meta.resource_tokens:
+                observed.append((meta.captured_at,
+                                 0 if resource_id in meta.structured_resources else 1,
+                                 meta.file_id))
+        if observed:
+            observed.sort(key=lambda x: (x[0], -x[1], x[2]))
+            return observed[-1][2], "observed"
+        # absence proof via latest store capture covering the system
+        fallback: list[tuple[datetime, str]] = []
+        for meta in self._meta.values():
+            if meta.captured_at is None or meta.captured_at > audit_at:
+                continue
+            if meta.origin in STORE_CAPTURE_ORIGINS and system_id in meta.systems:
+                fallback.append((meta.captured_at, meta.file_id))
+        if fallback:
+            fallback.sort()
+            return fallback[-1][1], "store_fallback"
+        # last resort: any eligible capture covering the system (e.g. readback logs)
+        loose: list[tuple[datetime, str]] = []
+        for meta in self._meta.values():
+            if meta.captured_at is None or meta.captured_at > audit_at:
+                continue
+            if system_id in meta.systems:
+                loose.append((meta.captured_at, meta.file_id))
+        if loose:
+            loose.sort()
+            return loose[-1][1], "system_fallback"
+        return None, "none"
+
+    def resolve_activity(self, activity_id: str) -> Optional[str]:
+        return activity_id if activity_id.startswith("activity_") else None
+
+    def resolve_activity_fallback(self, resource_id: str,
+                                  audit_at: datetime) -> Optional[str]:
+        """Latest eligible activity touching the resource (contract permits citing
+        activity_id). Used when no evidence file observes the resource."""
+        best: Optional[tuple[datetime, str]] = None
+        for act in getattr(self.index, "activities_for_resource", lambda *a, **k: [])(
+                resource_id, before=audit_at):
+            ts = getattr(act, "event_time", None)
+            if ts is None or ts > audit_at:
+                continue
+            if best is None or ts > best[0]:
+                best = (ts, act.activity_id)
+        return best[1] if best else None

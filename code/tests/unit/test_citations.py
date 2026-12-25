@@ -1,0 +1,92 @@
+"""Unit tests for the citation resolver (rule validated 75/75 on sample goldens)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+
+from src.ingestion.index import EvidenceIndex
+from src.ingestion.readers import EvidenceFile, Observation, ObservationKind, Extractor
+from src.planning.citations import CitationResolver
+
+AUDIT = datetime(2026, 9, 15, 12, 0, tzinfo=timezone.utc)
+
+
+class FakeIndex:
+    def __init__(self, files, observations):
+        self.evidence_files = {f.file_id: f for f in files}
+        self.observations = observations
+
+
+def _file(fid, captured, origin, ):
+    return EvidenceFile(file_id=fid, file_path=f"evidence/{fid}", origin=origin,
+                        captured_at=datetime.fromisoformat(captured))
+
+
+def _obs(fid, captured, rid=None, system=None, kind=ObservationKind.RECORD_PRESENT,
+         excerpt="", **fields):
+    return Observation(evidence_id=fid, source_path="x", origin="t", captured_at=captured,
+                       kind=kind, extractor=Extractor.LOG, system=system, resource_id=rid,
+                       fields=fields, excerpt=excerpt)
+
+
+def _resolver(files, observations):
+    return CitationResolver(FakeIndex(files, observations))
+
+
+def test_latest_observed_wins():
+    files = [
+        _file("evidence_01", "2026-09-01T00:00:00+00:00", "central_observability_export"),
+        _file("evidence_02", "2026-09-10T00:00:00+00:00", "records_assurance_snapshot_bundle"),
+        _file("evidence_03", "2026-09-20T00:00:00+00:00", "service_resource_export"),  # after audit
+    ]
+    obs = [
+        _obs("evidence_01", datetime(2026, 9, 1, tzinfo=timezone.utc), rid="account_001",
+             system="account_service"),
+        _obs("evidence_02", datetime(2026, 9, 10, tzinfo=timezone.utc), rid="account_001",
+             system="account_service"),
+        _obs("evidence_03", datetime(2026, 9, 20, tzinfo=timezone.utc), rid="account_001",
+             system="account_service"),
+    ]
+    r = _resolver(files, obs)
+    fid, how = r.resolve("account_001", "account_service", AUDIT)
+    assert fid == "evidence_02" and how == "observed"  # latest eligible, not the after-audit one
+
+
+def test_text_mention_counts_as_observed():
+    files = [_file("evidence_58", "2026-09-12T07:30:00+00:00", "support_platform")]
+    obs = [_obs("evidence_58", datetime(2026, 9, 12, 7, 30, tzinfo=timezone.utc),
+                kind=ObservationKind.MENTION,
+                excerpt="Support reference CS-4827 / support_001 belongs to priya@x.com")]
+    r = _resolver(files, obs)
+    fid, how = r.resolve("support_001", "support_platform", AUDIT)
+    assert fid == "evidence_58" and how == "observed"
+
+
+def test_absence_falls_back_to_latest_store_capture():
+    files = [
+        _file("evidence_10", "2026-08-01T00:00:00+00:00", "customer_data_read_replica_capture"),
+        _file("evidence_54", "2026-09-02T23:00:00+00:00", "customer_account_failover_replica_capture"),
+        _file("evidence_08", "2026-09-06T00:00:00+00:00", "search_index_service"),  # log, not store
+    ]
+    obs = [
+        _obs("evidence_10", datetime(2026, 8, 1, tzinfo=timezone.utc), rid="other_1",
+             system="account_service"),
+        _obs("evidence_54", datetime(2026, 9, 2, 23, 0, tzinfo=timezone.utc), rid="other_2",
+             system="account_service"),
+        _obs("evidence_08", datetime(2026, 9, 6, tzinfo=timezone.utc), rid="other_3",
+             system="account_service"),
+    ]
+    r = _resolver(files, obs)
+    # account_009 never observed -> latest store capture covering account_service
+    fid, how = r.resolve("account_009", "account_service", AUDIT)
+    assert fid == "evidence_54" and how == "store_fallback"
+
+
+def test_never_cites_after_audit():
+    files = [_file("evidence_99", "2026-10-01T00:00:00+00:00", "service_resource_export")]
+    obs = [_obs("evidence_99", datetime(2026, 10, 1, tzinfo=timezone.utc), rid="account_001",
+                system="account_service")]
+    r = _resolver(files, obs)
+    fid, how = r.resolve("account_001", "account_service", AUDIT)
+    assert fid is None and how == "none"

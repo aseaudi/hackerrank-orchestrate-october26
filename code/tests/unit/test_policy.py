@@ -1,0 +1,107 @@
+"""Unit tests for the deletion policy engine."""
+from __future__ import annotations
+
+import pytest
+
+from src.models import DeletionRule, ResourceState
+from src.policies.engine import PolicyEngine
+
+RULES = [
+    DeletionRule(rule_id="rule_01", data_category="USER_PROFILE", condition="Always", required_action="DELETE"),
+    DeletionRule(rule_id="rule_03", data_category="SEARCH_INDEX_ENTRY", condition="Always", required_action="DELETE"),
+    DeletionRule(rule_id="rule_05", data_category="SUPPORT_MESSAGE", condition="shared context", required_action="REDACT"),
+    DeletionRule(rule_id="rule_06", data_category="SUPPORT_ATTACHMENT", condition="only subject", required_action="DELETE"),
+    DeletionRule(rule_id="rule_07", data_category="ANALYTICS_PROFILE", condition="attributable", required_action="ANONYMIZE"),
+    DeletionRule(rule_id="rule_09", data_category="USER_EXPORT", condition="Always", required_action="DELETE"),
+    DeletionRule(rule_id="rule_10", data_category="MARKETING_PROFILE", condition="Always", required_action="DELETE"),
+    DeletionRule(rule_id="rule_12", data_category="SECURITY_AUDIT_LOG", condition="retention", required_action="RETAIN"),
+    DeletionRule(rule_id="rule_14", data_category="BACKUP_ARCHIVE", condition="blockable", required_action="RETAIN"),
+    DeletionRule(rule_id="rule_15", data_category="ACCOUNT_TOMBSTONE", condition="deleted account", required_action="REDACT"),
+]
+
+
+@pytest.fixture
+def engine():
+    return PolicyEngine(RULES)
+
+
+def test_delete_present_is_violation(engine):
+    ev = engine.evaluate("account_001", "account_service", "USER_PROFILE",
+                         ResourceState.PRESENT, ["email"])
+    assert not ev.satisfied and ev.violation is not None
+    assert ev.violation.finding_op == "REPORT_REMAINING_RECORD"
+    assert ev.violation.remediation_op == "DELETE_RECORD"
+    assert ev.violation.verify_op == "VERIFY_RECORD_ABSENT"
+
+
+def test_delete_absent_satisfied(engine):
+    ev = engine.evaluate("account_001", "account_service", "USER_PROFILE",
+                         ResourceState.ABSENT, [])
+    assert ev.satisfied and ev.verify_op == "VERIFY_RECORD_ABSENT"
+
+
+def test_analytics_exposed_is_exposed_pii(engine):
+    ev = engine.evaluate("analytics_1", "analytics_platform", "ANALYTICS_PROFILE",
+                         ResourceState.PRESENT, ["email"])
+    assert ev.violation.finding_op == "REPORT_EXPOSED_PII"
+    assert ev.violation.remediation_op == "ANONYMIZE_RECORD"
+
+
+def test_analytics_anonymized_satisfied(engine):
+    ev = engine.evaluate("analytics_1", "analytics_platform", "ANALYTICS_PROFILE",
+                         ResourceState.ANONYMIZED, [])
+    assert ev.satisfied and ev.verify_op == "VERIFY_RECORD_ANONYMIZED"
+
+
+def test_tombstone_redact(engine):
+    ev = engine.evaluate("tombstone_1", "identity_service", "ACCOUNT_TOMBSTONE",
+                         ResourceState.PRESENT, ["email", "phone"])
+    assert ev.violation.remediation_op == "REDACT_RECORD"
+    ok = engine.evaluate("tombstone_1", "identity_service", "ACCOUNT_TOMBSTONE",
+                         ResourceState.REDACTED, [])
+    assert ok.satisfied and ok.verify_op == "VERIFY_RECORD_REDACTED"
+
+
+def test_security_audit_retain_present(engine):
+    ev = engine.evaluate("audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
+                         ResourceState.PRESENT, [])
+    assert ev.satisfied and ev.verify_op == "VERIFY_RECORD_PRESENT"
+
+
+def test_backup_restorable_is_risk(engine):
+    ev = engine.evaluate("backup_1", "backup_service", "BACKUP_ARCHIVE",
+                         ResourceState.ACTIVE, [])
+    assert ev.violation.finding_op == "REPORT_RESTORE_RISK"
+    assert ev.violation.remediation_op == "BLOCK_RESTORE"
+    blocked = engine.evaluate("backup_1", "backup_service", "BACKUP_ARCHIVE",
+                              ResourceState.BLOCKED, [])
+    assert blocked.satisfied and blocked.verify_op == "VERIFY_RESTORE_BLOCKED"
+
+
+def test_data_flow_active_is_violation(engine):
+    ev = engine.evaluate("data_flow_1", "integration_service", "DATA_FLOW",
+                         ResourceState.ACTIVE, [])
+    assert ev.violation.finding_op == "REPORT_ACTIVE_DATA_FLOW"
+    assert ev.violation.remediation_op == "DISABLE_DATA_FLOW"
+    off = engine.evaluate("data_flow_1", "integration_service", "DATA_FLOW",
+                          ResourceState.DISABLED, [])
+    assert off.satisfied and off.verify_op == "VERIFY_DATA_FLOW_DISABLED"
+
+
+def test_unknown_state_is_not_a_violation(engine):
+    ev = engine.evaluate("account_001", "account_service", "USER_PROFILE",
+                         ResourceState.UNKNOWN, [])
+    assert ev.violation is None  # findings must be evidence-backed
+    assert not ev.satisfied
+
+
+def test_treatment_hint_overrides_category_action(engine):
+    # analytics-hosted contact record the worker tried to DELETE -> marketing semantics
+    ev = engine.evaluate("analytics_9914", "analytics_platform", "ANALYTICS_PROFILE",
+                         ResourceState.PRESENT, ["email_hash"], treatment_hint="DELETE")
+    assert ev.violation.finding_op == "REPORT_REMAINING_RECORD"
+    assert ev.violation.remediation_op == "DELETE_RECORD"
+    # consistent hint changes nothing
+    ev2 = engine.evaluate("analytics_1", "analytics_platform", "ANALYTICS_PROFILE",
+                          ResourceState.PRESENT, ["email"], treatment_hint="ANONYMIZE")
+    assert ev2.violation.remediation_op == "ANONYMIZE_RECORD"

@@ -1,0 +1,206 @@
+"""Investigation agent: dossier construction, bounded tool loop, LLM judgement."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+from ..ingestion.index import EvidenceIndex
+from ..llm.client import LLMClient
+from ..models import (DeletionRequest, DeletionRule, ObservationKind, ResolvedIdentity,
+                      ResourceState)
+from ..policies.engine import Evaluation, PolicyEngine
+from ..temporal.reconstructor import ReconstructedCase, ResourceTimeline
+from .prompts import INVESTIGATOR_SYSTEM, INVESTIGATOR_USER
+
+MAX_TOOL_ROUNDS = 3
+
+
+class ResourceJudgement(BaseModel):
+    resource_id: str
+    system_id: str = ""
+    category: str = ""
+    state: str = "UNKNOWN"
+    violated: bool = False
+    treatment: str = ""   # DELETE|REDACT|ANONYMIZE|DISABLE|BLOCK when violated
+    rationale: str = ""
+
+
+class EvidenceRequest(BaseModel):
+    tool: str
+    argument: str = ""
+
+
+class InvestigationJudgement(BaseModel):
+    authorizes_deletion: Optional[bool] = None
+    resource_judgements: list[ResourceJudgement] = Field(default_factory=list)
+    status: str = "INCOMPLETE"
+    status_rationale: str = ""
+    coverage_concerns: list[str] = Field(default_factory=list)
+    evidence_requests: list[EvidenceRequest] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------- dossier
+
+def _fmt_obs(ob, audit_at: datetime) -> str:
+    cap = ob.captured_at.isoformat() if ob.captured_at else "?"
+    fields = {k: v for k, v in ob.fields.items()
+              if k not in ("excerpt",) and v is not None}
+    fs = json.dumps(fields, ensure_ascii=False, default=str)
+    if len(fs) > 400:
+        fs = fs[:400] + "..."
+    return (f"    - [{ob.evidence_id}] captured {cap} kind={ob.kind.value} "
+            f"system={ob.system} type={ob.record_type} fields={fs}")
+
+
+def build_dossier(req: DeletionRequest, identity: ResolvedIdentity,
+                  rec: ReconstructedCase, evaluations: dict[str, Evaluation],
+                  rules: list[DeletionRule], audit_at: datetime) -> str:
+    lines: list[str] = []
+    lines.append("=== CASE ===")
+    lines.append(f"case_id: {req.case_id}")
+    lines.append(f"email: {req.email}")
+    lines.append(f"requested_at: {req.requested_at.isoformat()}")
+    lines.append(f"reported_status (CLAIM): {req.reported_status} at {req.reported_at.isoformat()}")
+    lines.append(f"audit_at (temporal cutoff): {audit_at.isoformat()}")
+    lines.append(f"request_text: {req.request_text}")
+    lines.append("")
+    lines.append("=== IDENTITY ===")
+    lines.append(f"user_id: {identity.user_id or '(unresolved)'}  name: {identity.name}")
+    lines.append(f"current email: {identity.current_email}  phone: {identity.current_phone}")
+    if identity.historical_emails:
+        lines.append(f"historical emails: {identity.historical_emails}")
+    if identity.historical_phones:
+        lines.append(f"historical phones: {identity.historical_phones}")
+    if identity.changes:
+        for ch in identity.changes:
+            lines.append(f"  identity change {ch.event_time.isoformat()} {ch.field_name}: "
+                         f"{ch.old_value!r} -> {ch.new_value!r} ({ch.audit_id})")
+    lines.append("")
+    lines.append("=== POLICY RULES ===")
+    for r in rules:
+        lines.append(f"- {r.rule_id} {r.data_category} [{r.condition}] => {r.required_action}")
+    lines.append("")
+    lines.append("=== RESOURCE TIMELINES (latest eligible observation first) ===")
+    if not rec.timelines:
+        lines.append("(no resources linked to this identity in evidence eligible at audit_at)")
+    for rid, tl in sorted(rec.timelines.items()):
+        hint = f"  treatment_hint(deletion-worker activities): {tl.treatment_hint}" if tl.treatment_hint else ""
+        lines.append(f"* {rid}  system={tl.system_id}  category={tl.category}{hint}")
+        if tl.latest_observation is not None:
+            lines.append(f"  DERIVED STATE AT AUDIT: {tl.state.value}"
+                         + (f"  exposed_fields={tl.exposed_fields}" if tl.exposed_fields else ""))
+            lines.append(_fmt_obs(tl.latest_observation, audit_at))
+        else:
+            lines.append("  DERIVED STATE AT AUDIT: UNKNOWN (no eligible structured observation)")
+        earlier = tl.observations[:-1]
+        for ob in earlier[-3:]:
+            lines.append(_fmt_obs(ob, audit_at) + "   (earlier)")
+        if tl.conflict:
+            lines.append("  NOTE: observations conflict across captures")
+        for a in tl.activities[-6:]:
+            lines.append(f"  activity claim [{a.activity_id}] {a.event_time.isoformat()} "
+                         f"{a.event_type} -> {a.target_system} result={a.reported_result} "
+                         f"(CLAIM): {a.details[:140]}")
+        for m in tl.mentions[-2:]:
+            exc = m.excerpt[:500].replace("\n", " ")
+            lines.append(f"  mention [{m.evidence_id}] captured "
+                         f"{m.captured_at.isoformat() if m.captured_at else '?'}: {exc}")
+        # NOTE: observations captured after audit_at are deliberately NOT shown —
+        # evidence created after the cutoff must never influence the answer.
+        for n in tl.notes:
+            lines.append(f"  note: {n}")
+        ev = evaluations.get(rid)
+        if ev is not None:
+            lines.append(f"  POLICY: required={ev.required_action} satisfied={ev.satisfied} "
+                         f"verify_op={ev.verify_op} rationale={ev.rationale}")
+        lines.append("")
+    if rec.expansion_notes:
+        lines.append("=== EXPANSION NOTES ===")
+        for n in rec.expansion_notes[:10]:
+            lines.append(f"- {n}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------- agent
+
+class InvestigatorAgent:
+    def __init__(self, client: LLMClient, index: EvidenceIndex, engine: PolicyEngine):
+        self.client = client
+        self.index = index
+        self.engine = engine
+
+    def investigate(self, req: DeletionRequest, identity: ResolvedIdentity,
+                    rec: ReconstructedCase, evaluations: dict[str, Evaluation],
+                    rules: list[DeletionRule], model: str) -> tuple[InvestigationJudgement, list[str]]:
+        audit_at = req.audit_at
+        dossier = build_dossier(req, identity, rec, evaluations, rules, audit_at)
+        # append metadata for every evidence file referenced by the timelines so the
+        # investigator can judge document provenance (origin, path, capture time)
+        meta_lines: list[str] = []
+        seen: set[str] = set()
+        for tl in rec.timelines.values():
+            for ob in (list(tl.observations) + list(tl.mentions) + list(tl.later_mentions)):
+                fid = ob.evidence_id
+                if fid and fid not in seen:
+                    seen.add(fid)
+                    ef = self.index.evidence_files.get(fid)
+                    if ef is not None:
+                        meta_lines.append(
+                            f"- {ef.file_id}: origin={ef.origin} path={ef.file_path} "
+                            f"captured_at={ef.captured_at.isoformat() if ef.captured_at else '?'}")
+        if meta_lines:
+            dossier += ("\n=== EVIDENCE FILES REFERENCED (provenance) ===\n"
+                        + "\n".join(meta_lines))
+        tool_log: list[str] = []
+        judgement: Optional[InvestigationJudgement] = None
+        for round_i in range(MAX_TOOL_ROUNDS + 1):
+            tool_note = ""
+            if round_i < MAX_TOOL_ROUNDS:
+                tool_note = ("\nIf you need more evidence, include up to 3 items in "
+                             "'evidence_requests'; they will be executed and you will be "
+                             "asked again. Otherwise leave it empty.")
+            user = INVESTIGATOR_USER.format(dossier=dossier, tool_note=tool_note)
+            out = self.client.structured(
+                case_id=req.case_id, node="investigate", agent="investigator", model=model,
+                system_prompt=INVESTIGATOR_SYSTEM, user_prompt=user,
+                schema=InvestigationJudgement,
+                max_tokens=self.client.config.judge_max_tokens)
+            if out.evidence_requests and round_i < MAX_TOOL_ROUNDS:
+                extra = self._run_tools(out.evidence_requests, audit_at, tool_log)
+                if extra:
+                    dossier += "\n\n=== ADDITIONAL EVIDENCE (requested) ===\n" + extra
+                    continue
+            judgement = out
+            break
+        if judgement is None:  # pragma: no cover
+            raise RuntimeError("investigator produced no judgement")
+        return judgement, tool_log
+
+    def _run_tools(self, requests: list[EvidenceRequest], audit_at: datetime,
+                   tool_log: list[str]) -> str:
+        parts: list[str] = []
+        for er in requests[:3]:
+            try:
+                if er.tool == "search_evidence":
+                    obs = self.index.search(er.argument, before=audit_at, limit=15)
+                    body = "\n".join(
+                        f"[{o.evidence_id}] {o.captured_at.isoformat() if o.captured_at else '?'} "
+                        f"{o.kind.value} {o.system} {o.resource_id}: {o.excerpt[:200]}"
+                        for o in obs) or "(no eligible results)"
+                elif er.tool == "read_evidence":
+                    body = self.index.text_excerpt(er.argument, max_chars=5000) or "(not found)"
+                elif er.tool == "resource_timeline":
+                    obs = self.index.observations_for_resource(er.argument, before=audit_at)
+                    body = "\n".join(_fmt_obs(o, audit_at) for o in obs[-20:]) or "(none)"
+                else:
+                    body = f"(unknown tool {er.tool})"
+            except Exception as exc:  # tool failures must not kill the case
+                body = f"(tool error: {exc})"
+            tool_log.append(f"{er.tool}({er.argument!r})")
+            parts.append(f"-- {er.tool}({er.argument!r}) --\n{body}")
+        return "\n".join(parts)

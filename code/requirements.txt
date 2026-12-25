@@ -1,0 +1,8 @@
+# Core
+pydantic>=2.7,<3
+langgraph>=0.2,<2
+langchain-core>=0.3,<1
+# Testing
+pytest>=8
+# Note: LLM access uses the Python standard library (urllib) against any
+# OpenAI-compatible /v1/chat/completions endpoint; no vendor SDK required.

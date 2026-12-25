@@ -1,0 +1,118 @@
+"""Contract validation for the output schema (per-case and full-file)."""
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+from ..ingestion.index import EvidenceIndex
+from ..models import (DeletionStatus, Phase, Step,
+                      FINDING_OPERATIONS, REMEDIATION_OPERATIONS, VERIFICATION_OPERATIONS,
+                      PHASE_ORDER)
+
+
+def validate_steps(status: str, steps: list, request, index: EvidenceIndex) -> list:
+    """Contract validation for one case's steps. Returns list of problems."""
+    problems: list = []
+    if status == DeletionStatus.NOT_APPLICABLE.value:
+        if steps:
+            problems.append("NOT_APPLICABLE must have empty steps")
+        return problems
+    if not steps:
+        problems.append(f"{status} case has no steps")
+        return problems
+    if status == DeletionStatus.COMPLETE.value and \
+            not any(s.phase == Phase.VERIFICATION for s in steps):
+        problems.append("COMPLETE case has no VERIFICATION steps")
+    for i, s in enumerate(steps, start=1):
+        if s.step_no != i:
+            problems.append(f"step_no {s.step_no} out of sequence (expected {i})")
+            break
+    last_phase = -1
+    for s in steps:
+        po = PHASE_ORDER[s.phase]
+        if po < last_phase:
+            problems.append(f"phase order violated at {s.operation}")
+            break
+        last_phase = po
+    for s in steps:
+        if s.phase == Phase.FINDING:
+            if not s.evidence_id:
+                problems.append(f"finding {s.resource_id} lacks evidence_id")
+            elif not _evidence_ok(s.evidence_id, request, index):
+                problems.append(f"finding {s.resource_id} cites invalid/late evidence "
+                                f"{s.evidence_id}")
+        elif status == DeletionStatus.INCOMPLETE.value:
+            if s.evidence_id:
+                problems.append(f"{s.phase.value} step {s.resource_id} must have empty "
+                                f"evidence_id")
+        elif status == DeletionStatus.COMPLETE.value:
+            if not s.evidence_id:
+                problems.append(f"COMPLETE verification {s.resource_id} lacks evidence_id")
+            elif not _evidence_ok(s.evidence_id, request, index):
+                problems.append(f"COMPLETE verification {s.resource_id} cites invalid/late "
+                                f"evidence {s.evidence_id}")
+    return problems
+
+
+def _evidence_ok(evidence_id: str, request, index: EvidenceIndex) -> bool:
+    if evidence_id.startswith("evidence_"):
+        ef = index.evidence_files.get(evidence_id)
+        if ef is None:
+            return False
+        return ef.captured_at is not None and ef.captured_at <= request.audit_at
+    if evidence_id.startswith(("activity_", "audit_")):
+        return True
+    return False
+
+
+def validate_output_file(path: Path, requests_path: Path) -> list:
+    """Full-file contract validation."""
+    problems: list = []
+    with open(path, encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    expected_ids = [r["case_id"] for r in
+                    csv.DictReader(open(requests_path, encoding="utf-8"))]
+    if len(rows) != len(expected_ids):
+        problems.append(f"row count {len(rows)} != {len(expected_ids)}")
+    ids = [r["case_id"] for r in rows]
+    if ids != sorted(ids):
+        problems.append("rows not sorted by case_id")
+    if len(set(ids)) != len(ids):
+        problems.append("duplicate case_ids")
+    if set(ids) != set(expected_ids):
+        problems.append("case_id set mismatch with deletion_requests.csv")
+    for r in rows:
+        cid = r["case_id"]
+        status = r["deletion_status"]
+        if status not in ("COMPLETE", "INCOMPLETE", "NOT_APPLICABLE"):
+            problems.append(f"{cid}: invalid status {status}")
+            continue
+        try:
+            steps = json.loads(r["steps_json"])
+        except json.JSONDecodeError as exc:
+            problems.append(f"{cid}: steps_json invalid JSON: {exc}")
+            continue
+        if not isinstance(steps, list):
+            problems.append(f"{cid}: steps_json is not an array")
+            continue
+        if status == "NOT_APPLICABLE" and steps:
+            problems.append(f"{cid}: NOT_APPLICABLE with non-empty steps")
+        for i, s in enumerate(steps, start=1):
+            if not isinstance(s, dict):
+                problems.append(f"{cid}: step {i} not an object")
+                continue
+            missing = {"step_no", "phase", "system_id", "resource_id", "operation",
+                       "state", "evidence_id"} - set(s.keys())
+            if missing:
+                problems.append(f"{cid}: step {i} missing fields {missing}")
+                continue
+            if s["step_no"] != i:
+                problems.append(f"{cid}: step_no {s['step_no']} != {i}")
+            op = s["operation"]
+            valid = (op in FINDING_OPERATIONS and s["state"] == FINDING_OPERATIONS[op]) or \
+                    (op in REMEDIATION_OPERATIONS and s["state"] == REMEDIATION_OPERATIONS[op]) or \
+                    (op in VERIFICATION_OPERATIONS and s["state"] == VERIFICATION_OPERATIONS[op])
+            if not valid:
+                problems.append(f"{cid}: step {i} invalid operation/state {op}/{s['state']}")
+    return problems
