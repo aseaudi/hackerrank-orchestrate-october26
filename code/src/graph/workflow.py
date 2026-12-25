@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -202,10 +203,60 @@ def build_graph(deps: WorkflowDeps):
 
     def route_after_validate(state: CaseGraphState) -> str:
         errors = state.get("errors", [])
-        if any(e.startswith("validation:") for e in errors) and \
+        validation_errors = [e for e in errors if e.startswith("validation:")]
+        # Only a status-shaped validation failure merits another model call.
+        # Citation, ordering, and empty-finding failures are deterministic and
+        # go through the local repair node instead.
+        llm_status_failure = any(
+            "COMPLETE case has no VERIFICATION" in e for e in validation_errors)
+        if validation_errors and llm_status_failure and \
                 state.get("retry_count", 0) <= 1 and state.get("judgement") is not None:
             return "reinvestigate"
+        if validation_errors and state.get("retry_count", 0) <= 2:
+            return "repair_case"
+        if validation_errors:
+            return "fail_case"
         return "finalize"
+
+    def repair_case(state: CaseGraphState) -> CaseGraphState:
+        """Repair deterministic output defects without asking the LLM again."""
+        req: DeletionRequest = state["request"]
+        errors = state.get("errors", [])
+        validation_errors = [e for e in errors if e.startswith("validation:")]
+        diagnostics = dict(state.get("diagnostics", {}))
+        steps = list(state.get("steps", []))
+
+        # Re-run the deterministic planner first. This recomputes status from
+        # policy violations and restores the required phase/step sequence.
+        if state.get("rec") is not None and state.get("evaluations") is not None:
+            plan = deps.planner.plan(req, state["identity"], state["rec"],
+                                     state["evaluations"], state.get("judgement"))
+            steps = plan.steps
+            state_status = plan.status
+            diagnostics["repair"] = "recomputed plan from deterministic evaluations"
+        else:
+            state_status = state.get("status", "INCOMPLETE")
+
+        # An uncited finding cannot be submitted. Drop that resource's steps and
+        # preserve the reason as a coverage concern for manual review.
+        bad_finding_resources = set()
+        for error in validation_errors:
+            match = re.search(r"finding ([^ ]+)", error)
+            if match and ("lacks evidence" in error or "invalid/late evidence" in error):
+                bad_finding_resources.add(match.group(1))
+        if bad_finding_resources:
+            steps = [s for s in steps if s.resource_id not in bad_finding_resources]
+            diagnostics.setdefault("coverage_concerns", []).extend(
+                f"{rid}: uncited finding dropped; manual review required"
+                for rid in sorted(bad_finding_resources))
+            diagnostics["manual_review"] = True
+
+        for i, step in enumerate(steps, start=1):
+            step.step_no = i
+        return {"status": state_status, "steps": steps,
+                "errors": [e for e in errors if not e.startswith("validation:")],
+                "retry_count": state.get("retry_count", 0) + 1,
+                "diagnostics": diagnostics}
 
     def finalize_node(state: CaseGraphState) -> CaseGraphState:
         req: DeletionRequest = state["request"]
@@ -247,6 +298,7 @@ def build_graph(deps: WorkflowDeps):
     g.add_node("investigate", investigate_node)
     g.add_node("plan_steps", plan_steps_node)
     g.add_node("validate_case", validate_case_node)
+    g.add_node("repair_case", repair_case)
     g.add_node("finalize", finalize_node)
     g.add_node("finalize_not_applicable", finalize_not_applicable)
     g.add_node("fail_case", fail_case)
@@ -272,8 +324,11 @@ def build_graph(deps: WorkflowDeps):
     g.add_edge("plan_steps", "validate_case")
     g.add_conditional_edges("validate_case", route_after_validate, {
         "reinvestigate": "investigate",
+        "repair_case": "repair_case",
+        "fail_case": "fail_case",
         "finalize": "finalize",
     })
+    g.add_edge("repair_case", "validate_case")
     g.add_edge("finalize", END)
     g.add_edge("finalize_not_applicable", END)
     g.add_edge("fail_case", END)
