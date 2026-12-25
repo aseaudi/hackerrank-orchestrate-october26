@@ -77,6 +77,34 @@ def test_graph_classification_failure_continues(deps, index, mock_llm):
     assert any("classification_failed" in e for e in (result.error or "").split("; "))
 
 
+def test_graph_classification_parse_error_continues(deps, index, mock_llm):
+    """LLMParseError (unparseable/off-schema output) must not crash the case:
+    it is recorded and the investigator re-checks applicability instead."""
+    mock_llm.parse_error_on = {"classify_request"}
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert "case_crashed" not in (result.error or "")
+    assert any("classification_failed" in e for e in (result.error or "").split("; "))
+    # the intended fallback ran: the investigator re-assessed the case
+    assert any(c["node"] == "investigate" for c in mock_llm.calls)
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert any(s.phase == Phase.FINDING for s in result.steps)
+
+
+def test_graph_investigation_parse_error_records_error(deps, index, mock_llm):
+    """A parse failure during investigation is recorded, not raised out of the graph."""
+    mock_llm.parse_error_on = {"investigate"}
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert "case_crashed" not in (result.error or "")
+    assert result.error and "investigation_failed" in result.error
+    assert any(s.phase == Phase.FINDING for s in result.steps)
+
+
 def test_batch_runner_resume_and_isolation(deps, index, mock_llm, tmp_path):
     results_file = tmp_path / "results.jsonl"
     diag_file = tmp_path / "diag.jsonl"

@@ -33,7 +33,8 @@ class MockLLM:
         self.classify_fn: Optional[Callable[[str], Classification]] = None
         self.structured_fn: Optional[Callable] = None
         self.calls: list[dict] = []
-        self.raise_on: set = set()  # node names to fail on
+        self.raise_on: set = set()  # node names to fail on (LLMProviderError)
+        self.parse_error_on: set = set()  # node names to fail on (LLMParseError)
 
     def _record(self, node: str, agent: str, prompt_tokens: int, completion_tokens: int):
         from src.llm.usage import UsageRecord
@@ -59,6 +60,9 @@ class MockLLM:
         if node in self.raise_on:
             from src.llm.client import LLMProviderError
             raise LLMProviderError(f"mock failure at {node}")
+        if node in self.parse_error_on:
+            from src.llm.client import LLMParseError
+            raise LLMParseError(f"mock parse failure at {node}")
         self._record(node, agent, 100, 50)
         if node == "classify_request":
             if self.classify_fn is not None:

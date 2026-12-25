@@ -11,7 +11,7 @@ from ..agents.classifier import classify_request
 from ..agents.investigator import InvestigatorAgent, InvestigationJudgement
 from ..config import AppConfig
 from ..ingestion.index import EvidenceIndex
-from ..llm.client import LLMClient, LLMProviderError
+from ..llm.client import LLMClient, LLMParseError, LLMProviderError
 from ..models import (CaseResult, DeletionRequest, DeletionStatus, Phase, Step)
 from ..output.validator import validate_steps
 from ..policies.engine import PolicyEngine
@@ -62,7 +62,7 @@ def build_graph(deps: WorkflowDeps):
         try:
             cls = classify_request(deps.client, req, cfg.llm.fast_model, req.case_id)
             return {"classification": cls, "authorizes_deletion": cls.authorizes_deletion}
-        except LLMProviderError as exc:
+        except (LLMProviderError, LLMParseError) as exc:
             log.warning("%s: classification failed: %s", req.case_id, exc)
             # fail explicitly: do not fabricate applicability
             return {"errors": state.get("errors", []) + [f"classification_failed: {exc}"],
@@ -160,7 +160,7 @@ def build_graph(deps: WorkflowDeps):
                 update["rec"] = rec
                 update["evaluations"] = evaluations
             return update
-        except LLMProviderError as exc:
+        except (LLMProviderError, LLMParseError) as exc:
             log.warning("%s: investigation failed: %s", req.case_id, exc)
             update["judgement"] = None
             update["errors"] = update["errors"] + [f"investigation_failed: {exc}"]
