@@ -13,6 +13,7 @@ from src.config import AppConfig
 from src.graph.workflow import WorkflowDeps, build_graph, run_case
 from src.ingestion.index import EvidenceIndex
 from src.models import DeletionRequest, DeletionStatus, Phase
+from src.output.validator import validate_steps
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from conftest import MockLLM  # noqa: E402
@@ -165,6 +166,31 @@ def test_graph_reconstruction_failure_fails_loudly(deps, index, mock_llm):
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
     assert "evidence_reconstruction_failed" in (result.error or "")
+    assert diags.get("manual_review") is True
+
+
+def test_graph_complete_case_steps_pass_contract_validation(deps, index, mock_llm):
+    """A finalized COMPLETE row must satisfy the output contract end-to-end:
+    verification steps present and every one evidence-backed."""
+    req = [r for r in index.load_requests() if r.case_id == "case_530"][0]
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.COMPLETE
+    assert result.steps and all(s.evidence_id for s in result.steps)
+    assert validate_steps(result.deletion_status.value, result.steps, req, index) == []
+
+
+def test_graph_ungroundable_case_fails_for_manual_review(deps, index, mock_llm):
+    """When no resource state can be grounded, no contract-valid plan exists
+    (no finding fits, and fabricating one is forbidden): the case must fail
+    explicitly for manual review rather than emit a step-less INCOMPLETE that
+    silently passes as a determination."""
+    req = [r for r in index.load_requests() if r.case_id == "case_45"][0]
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.steps == []
+    assert result.error and "validation" in result.error
     assert diags.get("manual_review") is True
 
 

@@ -253,6 +253,25 @@ class StepPlanner:
                 if unknowns:
                     concerns.append(
                         f"COMPLETE asserted with unresolved states: {unknowns}")
+                citable = [p for p in planned.values()
+                           if p.state != ResourceState.UNKNOWN and p.evidence_id]
+                if not citable:
+                    # COMPLETE must be provable by at least one evidence-backed
+                    # verification. With no citable resource state there is
+                    # nothing to prove completion with: downgrade instead of
+                    # emitting a COMPLETE the contract validator would reject.
+                    status = "INCOMPLETE"
+                    discrepancies.append(
+                        "LLM said COMPLETE but no resource state is evidence-citable; "
+                        "forced INCOMPLETE")
+                    concerns.append(
+                        "no citable resource state; completion cannot be established")
+                else:
+                    uncited = [p.resource_id for p in planned.values()
+                               if p.state != ResourceState.UNKNOWN and not p.evidence_id]
+                    if uncited:
+                        concerns.append(
+                            f"COMPLETE asserted without citable proof for: {uncited}")
 
         # ---- step generation
         steps: list[Step] = []
@@ -270,7 +289,7 @@ class StepPlanner:
                 findings.append((v.finding_op, p))
                 remediations.append((v.remediation_op, p))
             # verification coverage:
-            #  COMPLETE -> every clustered resource with a determinate final state
+            #  COMPLETE -> citable resources with a determinate final state
             #  INCOMPLETE -> the whole cluster (account + remediated + retained + compliant)
             verify = None
             if p.coverage_gap:
@@ -284,7 +303,10 @@ class StepPlanner:
             elif status == "INCOMPLETE" and p.state in VERIFY_OP_FOR_STATE:
                 # compliant cluster members still get verified
                 verify = VERIFY_OP_FOR_STATE[p.state]
-            if verify is not None and p.state != ResourceState.UNKNOWN:
+            if verify is not None and p.state != ResourceState.UNKNOWN and \
+                    (status != "COMPLETE" or p.evidence_id):
+                # A COMPLETE plan may only carry evidence-backed verifications;
+                # an uncited resource is a recorded concern, never an uncited step.
                 verifications.append((verify, p))
 
         for op, p in findings:

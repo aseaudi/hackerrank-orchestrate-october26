@@ -286,3 +286,68 @@ def test_llm_cannot_delete_retained_record(planner):
 
     assert all(step.operation == "VERIFY_RECORD_PRESENT" for step in plan.steps)
     assert not plan.resources[0].violated
+
+
+class NoCitations:
+    def resolve(self, rid, system, audit, allow_mentions=False):
+        return (None, "none")
+
+    def resolve_activity_fallback(self, rid, audit):
+        return None
+
+
+class PartialCitations:
+    def __init__(self, cited):
+        self.cited = set(cited)
+
+    def resolve(self, rid, system, audit, allow_mentions=False):
+        return (f"evidence_{rid}", "observed") if rid in self.cited else (None, "none")
+
+    def resolve_activity_fallback(self, rid, audit):
+        return None
+
+
+def _compliant_evaluations(planner, tls):
+    return {rid: planner.engine.evaluate(rid, tl.system_id, tl.category, tl.state,
+                                         tl.exposed_fields)
+            for rid, tl in tls.items()}
+
+
+_COMPLIANT_TLS = {
+    "account_001": ("account_service", "USER_PROFILE", ResourceState.ABSENT),
+    "audit_record_1": ("security_service", "SECURITY_AUDIT_LOG", ResourceState.PRESENT),
+}
+
+
+def test_complete_without_citable_state_is_forced_incomplete():
+    """An LLM COMPLETE claim with nothing citable must not produce a COMPLETE
+    plan: no verification can be evidence-backed, so validation could only
+    reject it. The planner downgrades and records why."""
+    engine = PolicyEngine(RULES)
+    planner = StepPlanner(engine, NoCitations())
+    tls = {rid: _timeline(rid, sys_, cat, state)
+           for rid, (sys_, cat, state) in _COMPLIANT_TLS.items()}
+    plan = planner.plan(_req(), _identity(), _rec(tls),
+                        _compliant_evaluations(planner, tls),
+                        InvestigationJudgement(status="COMPLETE"))
+    assert plan.status == "INCOMPLETE"
+    assert any("evidence-citable" in d for d in plan.discrepancies)
+    assert not any(s.phase == Phase.FINDING for s in plan.steps)
+
+
+def test_complete_never_emits_uncited_verifications():
+    """COMPLETE verifications are only emitted for resources with a resolvable
+    citation; uncited determinate resources become recorded concerns instead
+    of contract-violating uncited steps."""
+    engine = PolicyEngine(RULES)
+    planner = StepPlanner(engine, PartialCitations({"account_001"}))
+    tls = {rid: _timeline(rid, sys_, cat, state)
+           for rid, (sys_, cat, state) in _COMPLIANT_TLS.items()}
+    plan = planner.plan(_req(), _identity(), _rec(tls),
+                        _compliant_evaluations(planner, tls),
+                        InvestigationJudgement(status="COMPLETE"))
+    assert plan.status == "COMPLETE"
+    assert all(s.evidence_id for s in plan.steps)
+    vers = [s for s in plan.steps if s.phase == Phase.VERIFICATION]
+    assert [s.resource_id for s in vers] == ["account_001"]
+    assert any("audit_record_1" in c for c in plan.coverage_concerns)
