@@ -64,7 +64,8 @@ def test_tombstone_redact(engine):
 
 def test_security_audit_retain_present(engine):
     ev = engine.evaluate("audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
-                         ResourceState.PRESENT, [])
+                         ResourceState.PRESENT, [],
+                         fields={"retention_until": "2034-01-01T00:00:00Z"})
     assert ev.satisfied and ev.verify_op == "VERIFY_RECORD_PRESENT"
 
 
@@ -77,7 +78,8 @@ def test_retained_record_absent_is_not_satisfied(engine):
 
 def test_retained_transformed_record_is_not_deleted(engine):
     ev = engine.evaluate("audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
-                         ResourceState.REDACTED, [])
+                         ResourceState.REDACTED, [],
+                         fields={"retention_until": "2034-01-01T00:00:00Z"})
     assert ev.satisfied
     assert ev.verify_op == "VERIFY_RECORD_PRESENT"
     assert ev.violation is None
@@ -147,4 +149,12 @@ def test_retention_condition_uses_audit_cutoff():
         fields={"retention_until": "2026-09-10T00:00:00Z"},
         audit_at=datetime(2026, 9, 15, tzinfo=timezone.utc))
     assert retained.required_action == "RETAIN"
-    assert expired.required_action == "NONE" and expired.satisfied
+    assert expired.required_action == "DELETE"
+    assert expired.violation is not None and expired.violation.remediation_op == "DELETE_RECORD"
+
+
+def test_failed_redact_condition_falls_back_to_delete(engine):
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"], fields={})
+    assert ev.required_action == "DELETE"
+    assert ev.violation is not None and ev.violation.remediation_op == "DELETE_RECORD"

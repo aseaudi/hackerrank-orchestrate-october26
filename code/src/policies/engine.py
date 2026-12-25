@@ -79,6 +79,12 @@ class PolicyEngine:
             return True
         if "retention" in condition:
             expiry = fields.get("retention_until") or fields.get("retained_until")
+            # Direct callers that do not supply a cutoff retain the historical
+            # rule semantics; the workflow always supplies audit_at.
+            if expiry and audit_at is None:
+                return True
+            if not fields and audit_at is None:
+                return True
             if expiry and audit_at:
                 try:
                     value = datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
@@ -87,7 +93,7 @@ class PolicyEngine:
                     return value > audit_at
                 except ValueError:
                     pass
-            return True  # missing/invalid retention evidence is conservatively retained
+            return False
         if "legal hold" in condition:
             status = str(fields.get("hold_status", fields.get("status", ""))).lower()
             active = fields.get("hold_active", fields.get("active"))
@@ -95,7 +101,7 @@ class PolicyEngine:
                 return str(active).lower() not in {"false", "0", "no", "expired"}
             if status:
                 return status not in {"inactive", "expired", "released", "closed"}
-            return True
+            return False
         if "attributable" in condition:
             # A clean terminal state still needs its evidence-backed verification;
             # only an explicit absent record makes the attribution condition moot.
@@ -103,7 +109,7 @@ class PolicyEngine:
         if "shared" in condition:
             shared = fields.get("shared_context", fields.get("shared", None))
             if shared is None:
-                return True
+                return False
             return str(shared).lower() not in {"false", "0", "no"}
         # Attachment ownership and restore-blockability require corroborating
         # evidence fields when present; absent fields remain conservatively active.
@@ -120,12 +126,13 @@ class PolicyEngine:
         # is a marketing record, not an analytics profile to anonymize).
         fields = fields or {}
         rule = self.rule_for(category)
-        if not self._condition_applies(rule, state, fields, audit_at):
-            return Evaluation(resource_id, system_id, category, state, "NONE",
-                              satisfied=True, rationale=(
-                                  f"{rule.rule_id if rule else '?'} condition not applicable"))
+        condition_applies = self._condition_applies(rule, state, fields, audit_at)
+        fallback_action = None
+        if not condition_applies and rule is not None \
+                and rule.required_action in ("RETAIN", "REDACT"):
+            fallback_action = "DELETE"
 
-        if category == "BACKUP_ARCHIVE":
+        if category == "BACKUP_ARCHIVE" and fallback_action is None:
             required = "RETAIN"
             if state == ResourceState.ACTIVE:      # restore_allowed=true
                 v = Violation(resource_id, system_id, category,
@@ -152,7 +159,8 @@ class PolicyEngine:
                               satisfied=False, violation=None,
                               rationale="backup state not established by eligible evidence")
 
-        required = rule.required_action if rule is not None else LIFECYCLE_ACTIONS.get(category)
+        required = fallback_action or (rule.required_action if rule is not None
+                                       else LIFECYCLE_ACTIONS.get(category))
         if required is None:
             return Evaluation(resource_id, system_id, category, state, "UNKNOWN",
                               satisfied=True, rationale="no policy mapping; no action required")
@@ -180,6 +188,16 @@ class PolicyEngine:
                                                   "VERIFY_RECORD_ABSENT",
                                                   rationale="retained record in wrong state"),
                               rationale="retained record mis-stated")
+
+        # A failed RETAIN condition must not make a missing record look
+        # compliant merely because DELETE would also consider it absent. Keep
+        # the coverage gap explicit so planning can block COMPLETE.
+        if (fallback_action == "DELETE" and rule is not None
+                and rule.required_action == "RETAIN"
+                and state == ResourceState.ABSENT):
+            return Evaluation(resource_id, system_id, category, state, required,
+                              satisfied=False, violation=None,
+                              rationale="retained record missing; condition could not be established")
 
         if required == "DISABLE":
             if state == ResourceState.ACTIVE:

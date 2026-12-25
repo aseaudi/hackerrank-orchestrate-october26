@@ -282,9 +282,11 @@ def test_multi_system_cluster_and_anonymize_treatment(tmp_path):
     # analytics: ANONYMIZE (not delete)
     assert ops[("REMEDIATION", "analytics_007")] == "ANONYMIZE_RECORD"
     assert ops[("FINDING", "analytics_007")] == "REPORT_EXPOSED_PII"
-    # support record already redacted (requester fields null) -> compliant
+    # Without shared-context evidence, a support message's REDACT condition
+    # fails and falls back to deleting the record.
     assert rec.timelines["support_007"].state == ResourceState.REDACTED
-    assert ("FINDING", "support_007") not in ops
+    assert ops[("FINDING", "support_007")] == "REPORT_REMAINING_RECORD"
+    assert ops[("REMEDIATION", "support_007")] == "DELETE_RECORD"
 
 
 # ---------------------------------------------------------------- scenario 10 (drift)
