@@ -250,3 +250,32 @@ def test_risk_activity_discovers_flow_and_restore_resources():
         IDENT, AUDIT)
     assert rec.timelines["data_flow_001"].state == ResourceState.ACTIVE
     assert rec.timelines["backup_001"].state == ResourceState.ACTIVE
+
+
+def test_risk_activity_checks_establish_citable_states():
+    activities = [
+        ActivityRow("activity_flow_check", AUDIT, "CHECK_DATA_FLOW", "deletion_worker",
+                    "integration_service", "data_flow_001", "SUCCESS", "remains enabled"),
+        ActivityRow("activity_restore_check", AUDIT, "CHECK_RESTORE_ACCESS", "deletion_worker",
+                    "backup_service", "backup_001", "SUCCESS", "can still be restored"),
+    ]
+    index = FakeIndex([], activities)
+    recon = TemporalReconstructor(index)
+    flow = recon._build_timeline("data_flow_001", AUDIT)
+    backup = recon._build_timeline("backup_001", AUDIT)
+    assert (flow.state, flow.state_evidence_id) == (ResourceState.ACTIVE, "activity_flow_check")
+    assert (backup.state, backup.state_evidence_id) == (ResourceState.ACTIVE, "activity_restore_check")
+
+
+def test_sync_after_delete_marks_recreation_risk():
+    activities = [
+        ActivityRow("activity_delete", datetime(2026, 9, 1, tzinfo=timezone.utc),
+                    "DELETE_RECORD", "deletion_worker", "analytics_platform",
+                    "analytics_001", "SUCCESS", "deleted"),
+        ActivityRow("activity_sync", datetime(2026, 9, 2, tzinfo=timezone.utc),
+                    "SYNC_RECORD", "account_service", "analytics_platform",
+                    "analytics_001", "SUCCESS", "synced"),
+    ]
+    tl = TemporalReconstructor(FakeIndex([], activities))._build_timeline("analytics_001", AUDIT)
+    assert tl.state == ResourceState.PRESENT
+    assert tl.state_evidence_id == "activity_sync"

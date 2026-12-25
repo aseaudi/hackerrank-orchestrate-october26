@@ -141,7 +141,10 @@ class StepPlanner:
                         violation = new_ev.violation
                         violated = True
 
-            evidence_id, _how = self.citations.resolve(rid, tl.system_id, req.audit_at)
+            if tl.state_evidence_id:
+                evidence_id = tl.state_evidence_id
+            else:
+                evidence_id, _how = self.citations.resolve(rid, tl.system_id, req.audit_at)
             if not evidence_id:
                 evidence_id = self.citations.resolve_activity_fallback(
                     rid, req.audit_at) or ""

@@ -150,6 +150,7 @@ class ResourceTimeline:
     state: ResourceState = ResourceState.UNKNOWN
     exposed_fields: list[str] = field(default_factory=list)
     latest_observation: Optional[Observation] = None
+    state_evidence_id: str = ""
     conflict: bool = False
     treatment_hint: str = ""   # operation type attempted by deletion workers (policy intent)
     notes: list[str] = field(default_factory=list)
@@ -369,6 +370,10 @@ class TemporalReconstructor:
             if hints:
                 from collections import Counter
                 tl.treatment_hint = Counter(hints).most_common(1)[0][0]
+            activity_state = self._risk_state_from_activities(
+                resource_id, tl.category, acts, None)
+            if activity_state is not None:
+                tl.state, tl.state_evidence_id = activity_state
             # Activity results are claims, not observations of the resulting state.
             # In particular, DELETE_RECORD SUCCESS must not establish ABSENT: a
             # replica, log, export, or backup may still contain the record.
@@ -412,7 +417,51 @@ class TemporalReconstructor:
             # No eligible structured observation: mentions and activity results
             # provide context only, never a resulting resource state.
             tl.notes.append("only mentions available; state not directly observed")
+            activity_state = self._risk_state_from_activities(
+                resource_id, category, tl.activities, None)
+            if activity_state is not None:
+                tl.state, tl.state_evidence_id = activity_state
         return tl
+
+    @staticmethod
+    def _risk_state_from_activities(resource_id: str, category: str,
+                                    activities: list[ActivityRow],
+                                    latest_observation: Optional[Observation]) \
+            -> Optional[tuple[ResourceState, str]]:
+        """Derive explicit risk states from eligible activity checks.
+
+        Activity checks are usable signals for the challenge's flow/restore
+        controls. A later eligible observation remains authoritative.
+        """
+        candidates = []
+        for act in activities:
+            if act.reported_result not in ("SUCCESS", "PARTIAL"):
+                continue
+            if latest_observation is not None and latest_observation.captured_at \
+                    and latest_observation.captured_at >= act.event_time:
+                continue
+            if category == "DATA_FLOW":
+                if act.event_type == "CHECK_DATA_FLOW":
+                    candidates.append((act.event_time, ResourceState.ACTIVE, act.activity_id))
+                elif act.event_type == "DISABLE_DATA_FLOW":
+                    candidates.append((act.event_time, ResourceState.DISABLED, act.activity_id))
+            elif category == "BACKUP_ARCHIVE":
+                if act.event_type in ("CHECK_RESTORE_ACCESS", "RESTORE_BACKUP"):
+                    candidates.append((act.event_time, ResourceState.ACTIVE, act.activity_id))
+                elif act.event_type == "BLOCK_RESTORE":
+                    candidates.append((act.event_time, ResourceState.BLOCKED, act.activity_id))
+            elif act.event_type == "SYNC_RECORD":
+                prior_delete = any(
+                    other.event_type == "DELETE_RECORD"
+                    and other.event_time < act.event_time
+                    and other.reported_result in ("SUCCESS", "PARTIAL")
+                    for other in activities)
+                if prior_delete:
+                    candidates.append((act.event_time, ResourceState.PRESENT, act.activity_id))
+        if not candidates:
+            return None
+        _, state, evidence_id = max(candidates, key=lambda item: item[0])
+        return state, evidence_id
 
     def _category_for(self, eligible: list[Observation], system: str,
                       resource_id: str) -> str:
