@@ -64,6 +64,8 @@ def test_text_mention_does_not_prove_resource_state():
     r = _resolver(files, obs)
     fid, how = r.resolve("support_001", "support_platform", AUDIT)
     assert fid is None and how == "none"
+    fid, how = r.resolve("support_001", "support_platform", AUDIT, allow_mentions=True)
+    assert fid == "evidence_58" and how == "observed"
 
 
 def test_absence_falls_back_to_latest_store_capture():

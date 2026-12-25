@@ -78,7 +78,7 @@ class CitationResolver:
         return set(meta.systems) if meta else set()
 
     def resolve(self, resource_id: str, system_id: str,
-                audit_at: datetime) -> tuple[Optional[str], str]:
+                audit_at: datetime, allow_mentions: bool = False) -> tuple[Optional[str], str]:
         """Return (evidence_id, how). evidence_id may be None when nothing proves state."""
         observed: list[tuple[datetime, int, str]] = []
         for meta in self._meta.values():
@@ -86,9 +86,11 @@ class CitationResolver:
                 continue
             # A citation must point to the observation that established the
             # resource state, not a source_resource_id or unrelated text token.
-            if resource_id in meta.structured_resources:
+            if resource_id in meta.structured_resources or (
+                    allow_mentions and resource_id in meta.resource_tokens
+                    and not meta.has_structured):
                 observed.append((meta.captured_at,
-                                 0,
+                                 0 if resource_id in meta.structured_resources else 1,
                                  meta.file_id))
         if observed:
             observed.sort(key=lambda x: (x[0], -x[1], x[2]))
