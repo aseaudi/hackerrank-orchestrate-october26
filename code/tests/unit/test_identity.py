@@ -80,3 +80,33 @@ def test_identity_history_respects_audit_cutoff(resolver):
     assert "new@x.com" in ident.historical_emails
     assert ident.historical_phones == []
     assert ident.historical_email_hashes == []
+
+
+def test_duplicate_current_email_uses_latest_snapshot():
+    identities = {
+        "user_01": {"user_id": "user_01", "name": "Old", "email": "same@x.com",
+                    "phone": "1", "email_hash": "a", "updated_at": "2026-01-01T00:00:00Z"},
+        "user_02": {"user_id": "user_02", "name": "New", "email": "same@x.com",
+                    "phone": "2", "email_hash": "b", "updated_at": "2026-02-01T00:00:00Z"},
+    }
+    ident = IdentityResolver(FakeIndex(identities, [])).resolve("same@x.com")
+    assert ident.user_id == "user_02"
+
+
+def test_historical_email_uses_latest_matching_change():
+    changes = [
+        IdentityChange(audit_id="audit_old", user_id="user_01",
+                       event_time=datetime(2025, 1, 1, tzinfo=timezone.utc),
+                       field_name="email", old_value="same@x.com", new_value="one@x.com"),
+        IdentityChange(audit_id="audit_new", user_id="user_02",
+                       event_time=datetime(2025, 6, 1, tzinfo=timezone.utc),
+                       field_name="email", old_value="same@x.com", new_value="two@x.com"),
+    ]
+    identities = {
+        "user_01": {"user_id": "user_01", "name": "One", "email": "one@x.com",
+                    "phone": "1", "email_hash": "a", "updated_at": "2026-01-01T00:00:00Z"},
+        "user_02": {"user_id": "user_02", "name": "Two", "email": "two@x.com",
+                    "phone": "2", "email_hash": "b", "updated_at": "2026-01-01T00:00:00Z"},
+    }
+    ident = IdentityResolver(FakeIndex(identities, changes)).resolve("same@x.com")
+    assert ident.user_id == "user_02"
