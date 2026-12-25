@@ -179,7 +179,7 @@ def test_incomplete_steps_have_empty_evidence_for_remediation(planner):
             assert s.evidence_id == ""  # remediation/future verification do not
 
 
-def test_treatment_override_selects_ops(planner):
+def test_llm_cannot_invent_violation_or_remediation(planner):
     tls = {
         "support_001": _timeline("support_001", "support_platform", "SUPPORT_MESSAGE",
                                  ResourceState.UNKNOWN),
@@ -194,7 +194,25 @@ def test_treatment_override_selects_ops(planner):
             resource_id="support_001", state="PRESENT", violated=True,
             treatment="DELETE", rationale="customer form attachment, belongs only to subject")])
     plan = planner.plan(_req(), _identity(), rec, evaluations, judgement)
-    findings = [s for s in plan.steps if s.phase == Phase.FINDING]
-    rems = [s for s in plan.steps if s.phase == Phase.REMEDIATION]
-    assert findings[0].operation == "REPORT_REMAINING_RECORD"
-    assert rems[0].operation == "DELETE_RECORD"
+    assert not plan.steps
+    assert not plan.resources[0].violated
+    assert any("LLM flagged violation without deterministic basis" in concern
+               for concern in plan.coverage_concerns)
+
+
+def test_llm_cannot_delete_retained_record(planner):
+    tl = _timeline("audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
+                   ResourceState.PRESENT)
+    evaluations = {"audit_record_1": planner.engine.evaluate(
+        "audit_record_1", tl.system_id, tl.category, tl.state, tl.exposed_fields)}
+    rec = _rec({"audit_record_1": tl})
+    judgement = InvestigationJudgement(
+        status="INCOMPLETE", status_rationale="delete it",
+        resource_judgements=[ResourceJudgement(
+            resource_id="audit_record_1", state="PRESENT", violated=True,
+            treatment="DELETE", rationale="remove retained record")])
+
+    plan = planner.plan(_req(), _identity(), rec, evaluations, judgement)
+
+    assert all(step.operation == "VERIFY_RECORD_PRESENT" for step in plan.steps)
+    assert not plan.resources[0].violated

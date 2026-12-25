@@ -17,13 +17,6 @@ from ..models import (DeletionRequest, FINDING_OP_ORDER, FINDING_OPERATIONS, Pha
                       ResolvedIdentity)
 from ..policies.engine import Evaluation, PolicyEngine, Violation
 
-TREATMENT_OPS = {
-    "DELETE": ("REPORT_REMAINING_RECORD", "DELETE_RECORD", "VERIFY_RECORD_ABSENT"),
-    "REDACT": ("REPORT_EXPOSED_PII", "REDACT_RECORD", "VERIFY_RECORD_REDACTED"),
-    "ANONYMIZE": ("REPORT_EXPOSED_PII", "ANONYMIZE_RECORD", "VERIFY_RECORD_ANONYMIZED"),
-    "DISABLE": ("REPORT_ACTIVE_DATA_FLOW", "DISABLE_DATA_FLOW", "VERIFY_DATA_FLOW_DISABLED"),
-    "BLOCK": ("REPORT_RESTORE_RISK", "BLOCK_RESTORE", "VERIFY_RESTORE_BLOCKED"),
-}
 from ..planning.citations import CitationResolver
 from ..temporal.reconstructor import ReconstructedCase, ResourceTimeline
 
@@ -119,15 +112,10 @@ class StepPlanner:
                     discrepancies.append(
                         f"{rid}: LLM violated={j.violated} differs from deterministic {violated}")
                     if j.violated and not violated:
-                        # trust the LLM's stricter reading only if it also flags a concern
+                        # A judgement cannot create a violation or choose its
+                        # remediation. Findings must come from deterministic
+                        # policy evaluation and evidence-backed state.
                         concerns.append(f"{rid}: LLM flagged violation without deterministic basis")
-                    violated = j.violated if j.violated else violated
-                    if violated and violation is None:
-                        violation = Violation(
-                            resource_id=rid, system_id=tl.system_id, category=tl.category,
-                            finding_op="REPORT_REMAINING_RECORD", remediation_op="DELETE_RECORD",
-                            verify_op="VERIFY_RECORD_ABSENT",
-                            rationale="LLM-judged violation")
 
             # safety gate: a PRESENT/ACTIVE record under a destructive requirement can
             # never be compliant, regardless of LLM output
@@ -143,21 +131,6 @@ class StepPlanner:
                             f"{rid}: safety gate re-instated violation over LLM judgement")
                         violation = new_ev.violation
                         violated = True
-
-            # investigator treatment override: when the investigator judges a
-            # violation, its treatment class (e.g. attachment vs conversation)
-            # selects the finding/remediation/verification operation triple
-            if violated and j is not None:
-                t = (j.treatment or "").upper()
-                if t in TREATMENT_OPS:
-                    finding, remediation, verify = TREATMENT_OPS[t]
-                    base = violation.rationale if violation else "investigator-judged violation"
-                    violation = Violation(
-                        resource_id=rid, system_id=tl.system_id, category=tl.category,
-                        finding_op=finding, remediation_op=remediation, verify_op=verify,
-                        exposed_fields=tl.exposed_fields,
-                        rationale=f"{base} [treatment per investigator: {t}]")
-                    verify_op = verify
 
             evidence_id, _how = self.citations.resolve(rid, tl.system_id, req.audit_at)
             if not evidence_id:
