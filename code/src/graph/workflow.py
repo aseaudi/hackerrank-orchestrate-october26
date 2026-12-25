@@ -189,10 +189,14 @@ def build_graph(deps: WorkflowDeps):
         req: DeletionRequest = state["request"]
         steps: list[Step] = state.get("steps", [])
         problems = validate_steps(state["status"], steps, req, deps.index)
+        prior_errors = [e for e in state.get("errors", [])
+                        if not e.startswith("validation:")]
         if problems:
-            return {"errors": state.get("errors", []) + [f"validation: {p}" for p in problems],
+            return {"errors": prior_errors + [f"validation: {p}" for p in problems],
                     "retry_count": state.get("retry_count", 0) + 1}
-        return {}
+        # A successful retry clears stale validation errors so the case can
+        # finalize instead of being retried forever because of old diagnostics.
+        return {"errors": prior_errors}
 
     def route_after_validate(state: CaseGraphState) -> str:
         errors = state.get("errors", [])
