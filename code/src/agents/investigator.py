@@ -17,6 +17,8 @@ from ..temporal.reconstructor import ReconstructedCase, ResourceTimeline
 from .prompts import INVESTIGATOR_SYSTEM, INVESTIGATOR_USER
 
 MAX_TOOL_ROUNDS = 3
+MAX_MENTION_LINES = 8
+MENTION_CONTEXT_CHARS = 700
 
 
 class ResourceJudgement(BaseModel):
@@ -54,6 +56,21 @@ def _fmt_obs(ob, audit_at: datetime) -> str:
         fs = fs[:400] + "..."
     return (f"    - [{ob.evidence_id}] captured {cap} kind={ob.kind.value} "
             f"system={ob.system} type={ob.record_type} fields={fs}")
+
+
+def _mention_context(ob, tokens: list[str], radius: int = MENTION_CONTEXT_CHARS) -> str:
+    """Return text around a grounded identifier instead of an arbitrary prefix."""
+    text = ob.excerpt.replace("\n", " ")
+    low = text.lower()
+    positions = [low.find(token.lower()) for token in tokens if token and low.find(token.lower()) >= 0]
+    if not positions:
+        return text[:radius * 2]
+    pos = min(positions)
+    start = max(0, pos - radius)
+    end = min(len(text), pos + radius)
+    prefix = "..." if start else ""
+    suffix = "..." if end < len(text) else ""
+    return prefix + text[start:end] + suffix
 
 
 def build_dossier(req: DeletionRequest, identity: ResolvedIdentity,
@@ -105,8 +122,9 @@ def build_dossier(req: DeletionRequest, identity: ResolvedIdentity,
             lines.append(f"  activity claim [{a.activity_id}] {a.event_time.isoformat()} "
                          f"{a.event_type} -> {a.target_system} result={a.reported_result} "
                          f"(CLAIM): {a.details[:140]}")
-        for m in tl.mentions[-2:]:
-            exc = m.excerpt[:500].replace("\n", " ")
+        mention_tokens = [rid, *identity.all_identifiers]
+        for m in tl.mentions[-MAX_MENTION_LINES:]:
+            exc = _mention_context(m, mention_tokens)
             lines.append(f"  mention [{m.evidence_id}] captured "
                          f"{m.captured_at.isoformat() if m.captured_at else '?'}: {exc}")
         # NOTE: observations captured after audit_at are deliberately NOT shown —

@@ -556,7 +556,7 @@ def read_pdf_file(ev: EvidenceFile, root: Path) -> list[Observation]:
     return [Observation(
         evidence_id=ev.file_id, source_path=ev.file_path, origin=ev.origin,
         captured_at=ev.captured_at, kind=ObservationKind.MENTION, extractor=Extractor.PDF,
-        excerpt=re.sub(r"\n{2,}", "\n", text)[:6000], confidence=0.9)]
+        excerpt=re.sub(r"\n{2,}", "\n", text)[:20000], confidence=0.9)]
 
 
 def read_image_file(ev: EvidenceFile, root: Path) -> list[Observation]:
@@ -571,7 +571,7 @@ def read_image_file(ev: EvidenceFile, root: Path) -> list[Observation]:
     return [Observation(
         evidence_id=ev.file_id, source_path=ev.file_path, origin=ev.origin,
         captured_at=ev.captured_at, kind=ObservationKind.MENTION, extractor=Extractor.OCR,
-        excerpt=re.sub(r"\n{2,}", "\n", text)[:6000], confidence=0.7)]
+        excerpt=re.sub(r"\n{2,}", "\n", text)[:20000], confidence=0.7)]
 
 
 # --------------------------------------------------------------------- dispatcher
