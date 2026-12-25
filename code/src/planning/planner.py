@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import re
 from typing import Optional
 
 from ..agents.investigator import InvestigationJudgement
@@ -70,6 +71,30 @@ class StepPlanner:
         self.engine = engine
         self.citations = citations
 
+    @staticmethod
+    def _mention_upgrade(tl: ResourceTimeline, identity: ResolvedIdentity,
+                         judgement, audit_at: datetime) -> Optional[str]:
+        evidence_id = judgement.evidence_id
+        if not evidence_id:
+            match = re.search(r"\b(evidence_\d+)\b", judgement.rationale or "")
+            evidence_id = match.group(1) if match else ""
+        if not evidence_id:
+            return None
+        identifiers = [tl.resource_id, *identity.all_identifiers]
+        for mention in tl.mentions:
+            if mention.evidence_id != evidence_id or not mention.captured_at \
+                    or mention.captured_at > audit_at:
+                continue
+            text = mention.excerpt + " " + " ".join(str(v) for v in mention.fields.values())
+            low = text.lower()
+            resource_positions = [m.start() for m in re.finditer(
+                re.escape(tl.resource_id.lower()), low)]
+            subject_positions = [m.start() for ident in identity.all_identifiers
+                                 for m in re.finditer(re.escape(ident.lower()), low)]
+            if any(abs(rp - sp) <= 200 for rp in resource_positions for sp in subject_positions):
+                return evidence_id
+        return None
+
     def plan(self, req: DeletionRequest, identity: ResolvedIdentity,
              rec: ReconstructedCase, evaluations: dict[str, Evaluation],
              judgement: Optional[InvestigationJudgement]) -> Plan:
@@ -100,6 +125,7 @@ class StepPlanner:
             j = judgements_by_rid.get(rid)
             state = det_state
             state_source = "deterministic"
+            state_evidence_override = ""
             violated = det_violation is not None
             violation = det_violation
             verify_op = det_verify
@@ -109,7 +135,20 @@ class StepPlanner:
                 except ValueError:
                     j_state = det_state
                     discrepancies.append(f"{rid}: LLM returned invalid state {j.state!r}; kept deterministic")
-                if j_state != det_state:
+                mention_evidence = None
+                if det_state == ResourceState.UNKNOWN and j_state == ResourceState.PRESENT:
+                    mention_evidence = self._mention_upgrade(tl, identity, j, req.audit_at)
+                if mention_evidence:
+                    state = ResourceState.PRESENT
+                    state_source = "llm_mention"
+                    state_evidence_override = mention_evidence
+                    ev = self.engine.evaluate(
+                        rid, tl.system_id, tl.category, state, tl.exposed_fields,
+                        treatment_hint=tl.treatment_hint)
+                    violation = ev.violation
+                    verify_op = ev.verify_op
+                    violated = violation is not None
+                elif j_state != det_state:
                     discrepancies.append(
                         f"{rid}: LLM state {j_state.value} differs from deterministic "
                         f"{det_state.value}; kept deterministic")
@@ -141,7 +180,9 @@ class StepPlanner:
                         violation = new_ev.violation
                         violated = True
 
-            if tl.state_evidence_id:
+            if state_evidence_override:
+                evidence_id = state_evidence_override
+            elif tl.state_evidence_id:
                 evidence_id = tl.state_evidence_id
             else:
                 evidence_id, _how = self.citations.resolve(rid, tl.system_id, req.audit_at)

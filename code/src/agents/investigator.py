@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
@@ -29,6 +30,7 @@ class ResourceJudgement(BaseModel):
     violated: bool = False
     treatment: str = ""   # DELETE|REDACT|ANONYMIZE|DISABLE|BLOCK when violated
     rationale: str = ""
+    evidence_id: str = ""
 
 
 class EvidenceRequest(BaseModel):

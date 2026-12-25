@@ -12,6 +12,7 @@ from src.policies.engine import PolicyEngine, DeletionRule
 from src.planning.citations import CitationResolver
 from src.planning.planner import StepPlanner
 from src.temporal.reconstructor import ResourceTimeline
+from src.ingestion.readers import Observation, ObservationKind, Extractor
 
 AUDIT = datetime(2026, 9, 15, 12, 0, tzinfo=timezone.utc)
 RULES = [
@@ -19,6 +20,7 @@ RULES = [
     DeletionRule(rule_id="rule_03", data_category="SEARCH_INDEX_ENTRY", condition="Always", required_action="DELETE"),
     DeletionRule(rule_id="rule_07", data_category="ANALYTICS_PROFILE", condition="attributable", required_action="ANONYMIZE"),
     DeletionRule(rule_id="rule_12", data_category="SECURITY_AUDIT_LOG", condition="retention", required_action="RETAIN"),
+    DeletionRule(rule_id="rule_06", data_category="SUPPORT_ATTACHMENT", condition="only subject", required_action="DELETE"),
 ]
 
 
@@ -166,6 +168,28 @@ def test_llm_state_cannot_replace_deterministic_present_state(planner):
     assert resource.violated
     assert plan.status == "INCOMPLETE"
     assert any("kept deterministic" in d for d in plan.discrepancies)
+
+
+def test_eligible_co_located_mention_can_upgrade_unknown_state(planner):
+    mention = Observation(
+        evidence_id="evidence_58", source_path="delivery.pdf", captured_at=AUDIT,
+        kind=ObservationKind.MENTION, extractor=Extractor.PDF,
+        excerpt="support_001 belongs to a@b.com and remains in the archive")
+    tl = _timeline("support_001", "support_platform", "SUPPORT_ATTACHMENT",
+                   ResourceState.UNKNOWN)
+    tl.mentions = [mention]
+    evaluations = {"support_001": planner.engine.evaluate(
+        "support_001", tl.system_id, tl.category, tl.state, tl.exposed_fields)}
+    rec = _rec({"support_001": tl})
+    judgement = InvestigationJudgement(
+        status="INCOMPLETE", resource_judgements=[ResourceJudgement(
+            resource_id="support_001", state="PRESENT", violated=True,
+            evidence_id="evidence_58", treatment="DELETE")])
+    plan = planner.plan(_req(), _identity(), rec, evaluations, judgement)
+    assert plan.resources[0].state == ResourceState.PRESENT
+    assert plan.resources[0].state_source == "llm_mention"
+    assert plan.steps[0].evidence_id == "evidence_58"
+    assert any(s.operation == "DELETE_RECORD" for s in plan.steps)
 
 
 def test_incomplete_steps_have_empty_evidence_for_remediation(planner):
