@@ -105,3 +105,31 @@ def test_treatment_hint_overrides_category_action(engine):
     ev2 = engine.evaluate("analytics_1", "analytics_platform", "ANALYTICS_PROFILE",
                           ResourceState.PRESENT, ["email"], treatment_hint="ANONYMIZE")
     assert ev2.violation.remediation_op == "ANONYMIZE_RECORD"
+
+
+def test_loaded_rule_action_is_authoritative():
+    custom = PolicyEngine([
+        DeletionRule(rule_id="custom", data_category="USER_PROFILE",
+                     condition="Always", required_action="REDACT")
+    ])
+    ev = custom.evaluate("account_001", "account_service", "USER_PROFILE",
+                         ResourceState.PRESENT, ["email"])
+    assert ev.required_action == "REDACT"
+    assert ev.violation.remediation_op == "REDACT_RECORD"
+
+
+def test_retention_condition_uses_audit_cutoff():
+    from datetime import datetime, timezone
+    policy = PolicyEngine(RULES)
+    retained = policy.evaluate(
+        "audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
+        ResourceState.PRESENT, [],
+        fields={"retention_until": "2026-09-20T00:00:00Z"},
+        audit_at=datetime(2026, 9, 15, tzinfo=timezone.utc))
+    expired = policy.evaluate(
+        "audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
+        ResourceState.PRESENT, [],
+        fields={"retention_until": "2026-09-10T00:00:00Z"},
+        audit_at=datetime(2026, 9, 15, tzinfo=timezone.utc))
+    assert retained.required_action == "RETAIN"
+    assert expired.required_action == "NONE" and expired.satisfied

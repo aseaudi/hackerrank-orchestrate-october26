@@ -17,7 +17,6 @@ from typing import Optional
 from ..ingestion.index import ActivityRow, EvidenceIndex
 from ..models import (Observation, ObservationKind, ResolvedIdentity, ResourceState,
                       SYSTEM_BY_FAMILY)
-from ..policies.engine import ACTION_BY_CATEGORY
 
 USER_REF_RE = re.compile(r"\buser_\d+\b")
 RES_TOKEN_RE = re.compile(
@@ -384,11 +383,6 @@ class TemporalReconstructor:
         if hints:
             from collections import Counter
             tl.treatment_hint = Counter(hints).most_common(1)[0][0]
-            expected = ACTION_BY_CATEGORY.get(category, "")
-            if tl.treatment_hint and expected and tl.treatment_hint != expected:
-                tl.notes.append(
-                    f"deletion-worker activities attempted {tl.treatment_hint} treatment; "
-                    f"category {category} implies {expected} — verify classification")
         states = []
         for ob in eligible:
             if ob.kind == ObservationKind.MENTION:

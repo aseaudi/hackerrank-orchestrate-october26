@@ -7,28 +7,14 @@ Independently testable: pure function of (category, state, fields).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Optional
 
 from ..models import DeletionRule, ResourceState
 
-ACTION_BY_CATEGORY = {
-    "USER_PROFILE": "DELETE",
-    "SECONDARY_IDENTIFIER": "DELETE",
-    "SEARCH_INDEX_ENTRY": "DELETE",
-    "CACHE_ENTRY": "DELETE",
-    "SUPPORT_MESSAGE": "REDACT",
-    "SUPPORT_ATTACHMENT": "DELETE",
-    "ANALYTICS_PROFILE": "ANONYMIZE",
-    "PRODUCT_TELEMETRY": "ANONYMIZE",
-    "USER_EXPORT": "DELETE",
-    "MARKETING_PROFILE": "DELETE",
-    "EMAIL_DELIVERY_LOG": "REDACT",
-    "SECURITY_AUDIT_LOG": "RETAIN",
-    "LEGAL_HOLD_RECORD": "RETAIN",
-    "BACKUP_ARCHIVE": "RETAIN",
-    "ACCOUNT_TOMBSTONE": "REDACT",
-    "DATA_FLOW": "DISABLE",       # lifecycle: active flows must be stopped
-}
+# DATA_FLOW is a lifecycle control rather than a deletion-rule data category in
+# the supplied CSV. All data-category actions must come from the loaded rules.
+LIFECYCLE_ACTIONS = {"DATA_FLOW": "DISABLE"}
 
 # finding/remediation/verification operations per (category, situation)
 VIOLATION_OP = {
@@ -82,16 +68,65 @@ class PolicyEngine:
     def rule_for(self, category: str) -> Optional[DeletionRule]:
         return self.rules.get(category)
 
+    @staticmethod
+    def _condition_applies(rule: Optional[DeletionRule], state: ResourceState,
+                           fields: dict, audit_at: Optional[datetime]) -> bool:
+        """Evaluate the small, participant-facing condition vocabulary in the CSV."""
+        if rule is None:
+            return True
+        condition = rule.condition.lower()
+        if "always" in condition:
+            return True
+        if "retention" in condition:
+            expiry = fields.get("retention_until") or fields.get("retained_until")
+            if expiry and audit_at:
+                try:
+                    value = datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
+                    if value.tzinfo is None:
+                        value = value.replace(tzinfo=audit_at.tzinfo)
+                    return value > audit_at
+                except ValueError:
+                    pass
+            return True  # missing/invalid retention evidence is conservatively retained
+        if "legal hold" in condition:
+            status = str(fields.get("hold_status", fields.get("status", ""))).lower()
+            active = fields.get("hold_active", fields.get("active"))
+            if active is not None:
+                return str(active).lower() not in {"false", "0", "no", "expired"}
+            if status:
+                return status not in {"inactive", "expired", "released", "closed"}
+            return True
+        if "attributable" in condition:
+            # A clean terminal state still needs its evidence-backed verification;
+            # only an explicit absent record makes the attribution condition moot.
+            return state != ResourceState.ABSENT
+        if "shared" in condition:
+            shared = fields.get("shared_context", fields.get("shared", None))
+            if shared is None:
+                return True
+            return str(shared).lower() not in {"false", "0", "no"}
+        # Attachment ownership and restore-blockability require corroborating
+        # evidence fields when present; absent fields remain conservatively active.
+        return True
+
     def evaluate(self, resource_id: str, system_id: str, category: str,
                  state: ResourceState, exposed_fields: list[str],
-                 treatment_hint: str = "") -> Evaluation:
+                 treatment_hint: str = "", fields: Optional[dict] = None,
+                 audit_at: Optional[datetime] = None) -> Evaluation:
         # Policy-intent override: the operation type a deletion worker attempted on a
         # resource reflects the treatment class the platform's policy assigned to it.
         # When it conflicts with the evidence-inferred category action, trust the
         # activity (e.g. an analytics-hosted contact record the worker tried to DELETE
         # is a marketing record, not an analytics profile to anonymize).
+        fields = fields or {}
         hint_action = {"DELETE": "DELETE", "ANONYMIZE": "ANONYMIZE",
                        "REDACT": "REDACT"}.get(treatment_hint, "")
+
+        rule = self.rule_for(category)
+        if not self._condition_applies(rule, state, fields, audit_at):
+            return Evaluation(resource_id, system_id, category, state, "NONE",
+                              satisfied=True, rationale=(
+                                  f"{rule.rule_id if rule else '?'} condition not applicable"))
 
         if category == "BACKUP_ARCHIVE":
             required = "RETAIN"
@@ -126,11 +161,10 @@ class PolicyEngine:
                                                   rationale="backup state unknown"),
                               rationale="unknown backup state")
 
-        required = ACTION_BY_CATEGORY.get(category)
+        required = rule.required_action if rule is not None else LIFECYCLE_ACTIONS.get(category)
         if hint_action and required in ("DELETE", "ANONYMIZE", "REDACT") \
                 and required != hint_action:
             required = hint_action
-        rule = self.rule_for(category)
         if required is None:
             return Evaluation(resource_id, system_id, category, state, "UNKNOWN",
                               satisfied=True, rationale="no policy mapping; no action required")

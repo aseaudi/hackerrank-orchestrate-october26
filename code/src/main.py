@@ -175,7 +175,10 @@ def _dry_run(index: EvidenceIndex, requests, args) -> int:
             stats["empty_cluster"] += 1
         stats["clusters"] += len(rec.timelines)
         for rid, tl in rec.timelines.items():
-            ev = engine.evaluate(rid, tl.system_id, tl.category, tl.state, tl.exposed_fields)
+            ev = engine.evaluate(rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
+                                 fields=(tl.latest_observation.fields
+                                         if tl.latest_observation else {}),
+                                 audit_at=req.audit_at)
             if not ev.satisfied and ev.violation:
                 stats["violations"] += 1
     print(json.dumps(stats, indent=2))

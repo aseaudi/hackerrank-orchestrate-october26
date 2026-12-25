@@ -103,7 +103,9 @@ def build_graph(deps: WorkflowDeps):
         for rid, tl in rec.timelines.items():
             evaluations[rid] = deps.engine.evaluate(
                 rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
-                treatment_hint=tl.treatment_hint)
+                treatment_hint=tl.treatment_hint,
+                fields=(tl.latest_observation.fields if tl.latest_observation else {}),
+                audit_at=state["request"].audit_at)
         diags = dict(state.get("diagnostics", {}))
         diags["policy"] = {rid: {"category": tl.category, "state": tl.state.value,
                                  "hint": tl.treatment_hint,
