@@ -176,10 +176,15 @@ class PolicyEngine:
                                   rationale=f"{rule.rule_id if rule else '?'}: retain")
             if state in (ResourceState.ABSENT, ResourceState.UNKNOWN):
                 return Evaluation(resource_id, system_id, category, state, required,
-                                  satisfied=(state == ResourceState.ABSENT),
+                                  satisfied=False,
                                   verify_op=None,
-                                  rationale="retained record missing or unknown"
-                                  if state == ResourceState.ABSENT else "state unknown")
+                                  rationale="retained record missing or unknown")
+            if state in (ResourceState.REDACTED, ResourceState.ANONYMIZED):
+                # Retention is about preserving the record. A privacy-safe
+                # representation remains available and must not be deleted.
+                return Evaluation(resource_id, system_id, category, state, required,
+                                  satisfied=True, verify_op="VERIFY_RECORD_PRESENT",
+                                  rationale="retained record remains available in transformed form")
             return Evaluation(resource_id, system_id, category, state, required,
                               satisfied=False,
                               violation=Violation(resource_id, system_id, category,

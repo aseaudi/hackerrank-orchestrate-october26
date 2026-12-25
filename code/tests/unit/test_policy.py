@@ -68,6 +68,21 @@ def test_security_audit_retain_present(engine):
     assert ev.satisfied and ev.verify_op == "VERIFY_RECORD_PRESENT"
 
 
+def test_retained_record_absent_is_not_satisfied(engine):
+    ev = engine.evaluate("audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
+                         ResourceState.ABSENT, [])
+    assert not ev.satisfied
+    assert ev.violation is None
+
+
+def test_retained_transformed_record_is_not_deleted(engine):
+    ev = engine.evaluate("audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
+                         ResourceState.REDACTED, [])
+    assert ev.satisfied
+    assert ev.verify_op == "VERIFY_RECORD_PRESENT"
+    assert ev.violation is None
+
+
 def test_backup_restorable_is_risk(engine):
     ev = engine.evaluate("backup_1", "backup_service", "BACKUP_ARCHIVE",
                          ResourceState.ACTIVE, [])
