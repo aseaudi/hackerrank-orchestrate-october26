@@ -123,6 +123,15 @@ def test_compliant_case_is_complete_with_citations(planner):
     assert all(s.evidence_id for s in plan.steps)  # COMPLETE verifications cite evidence
 
 
+def test_empty_cluster_cannot_be_complete(planner):
+    rec = _rec({})
+    plan = planner.plan(_req(), _identity(), rec, {},
+                        InvestigationJudgement(status="COMPLETE"))
+    assert plan.status == "INCOMPLETE"
+    assert not plan.steps
+    assert any("empty evidence cluster" in concern for concern in plan.coverage_concerns)
+
+
 def test_llm_cannot_force_complete_over_violation(planner):
     tls = {
         "search_001": _timeline("search_001", "search_service", "SEARCH_INDEX_ENTRY",

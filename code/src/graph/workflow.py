@@ -97,6 +97,9 @@ def build_graph(deps: WorkflowDeps):
         diags["expansion_notes"] = rec.expansion_notes
         return {"rec": rec, "diagnostics": diags}
 
+    def route_after_identity(state: CaseGraphState) -> str:
+        return "gather_evidence" if state["identity"].user_id else "fail_case"
+
     def evaluate_policy_node(state: CaseGraphState) -> CaseGraphState:
         rec = state["rec"]
         evaluations = {}
@@ -245,7 +248,10 @@ def build_graph(deps: WorkflowDeps):
         "fail_case": "fail_case",
         "resolve_identity": "resolve_identity",
     })
-    g.add_edge("resolve_identity", "gather_evidence")
+    g.add_conditional_edges("resolve_identity", route_after_identity, {
+        "gather_evidence": "gather_evidence",
+        "fail_case": "fail_case",
+    })
     g.add_edge("gather_evidence", "evaluate_policy")
     g.add_edge("evaluate_policy", "investigate")
     g.add_conditional_edges("investigate", route_after_investigate, {

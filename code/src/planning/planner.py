@@ -76,6 +76,15 @@ class StepPlanner:
         discrepancies: list[str] = []
         concerns: list[str] = list(judgement.coverage_concerns) if judgement else []
 
+        if not identity.user_id:
+            return Plan(status="INCOMPLETE", steps=[], resources=[],
+                        discrepancies=["identity unresolved; no deletion determination made"],
+                        coverage_concerns=["subject identity could not be resolved"])
+        if not rec.timelines:
+            return Plan(status="INCOMPLETE", steps=[], resources=[],
+                        discrepancies=["no eligible evidence resources were grounded"],
+                        coverage_concerns=["empty evidence cluster; completion cannot be established"])
+
         if judgement is not None and judgement.status == "NOT_APPLICABLE":
             pass  # handled by caller; planner only runs for deletion cases
 
