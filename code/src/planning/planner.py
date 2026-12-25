@@ -143,8 +143,7 @@ class StepPlanner:
                     state_source = "llm_mention"
                     state_evidence_override = mention_evidence
                     ev = self.engine.evaluate(
-                        rid, tl.system_id, tl.category, state, tl.exposed_fields,
-                        treatment_hint=tl.treatment_hint)
+                        rid, tl.system_id, tl.category, state, tl.exposed_fields)
                     violation = ev.violation
                     verify_op = ev.verify_op
                     violated = violation is not None
@@ -172,8 +171,7 @@ class StepPlanner:
                 if req_action in ("DELETE", "ANONYMIZE", "REDACT", "DISABLE") or \
                         (tl.category == "BACKUP_ARCHIVE" and state == ResourceState.ACTIVE):
                     new_ev = self.engine.evaluate(rid, tl.system_id, tl.category, state,
-                                                  tl.exposed_fields,
-                                                  treatment_hint=tl.treatment_hint)
+                                                  tl.exposed_fields)
                     if new_ev.violation is not None:
                         discrepancies.append(
                             f"{rid}: safety gate re-instated violation over LLM judgement")

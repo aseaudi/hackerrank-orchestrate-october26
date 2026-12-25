@@ -106,12 +106,10 @@ def build_graph(deps: WorkflowDeps):
         for rid, tl in rec.timelines.items():
             evaluations[rid] = deps.engine.evaluate(
                 rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
-                treatment_hint=tl.treatment_hint,
                 fields=(tl.latest_observation.fields if tl.latest_observation else {}),
                 audit_at=state["request"].audit_at)
         diags = dict(state.get("diagnostics", {}))
         diags["policy"] = {rid: {"category": tl.category, "state": tl.state.value,
-                                 "hint": tl.treatment_hint,
                                  "satisfied": ev.satisfied,
                                  "violation": (ev.violation.finding_op if ev.violation else None)}
                            for rid, (tl, ev) in
@@ -152,7 +150,6 @@ def build_graph(deps: WorkflowDeps):
                 evaluations[rid] = deps.engine.evaluate(
                     rid, timeline.system_id, timeline.category, timeline.state,
                     timeline.exposed_fields,
-                    treatment_hint=timeline.treatment_hint,
                     fields=(timeline.latest_observation.fields
                             if timeline.latest_observation else {}),
                     audit_at=req.audit_at)

@@ -52,7 +52,7 @@ def _run_case(root: Path, case_id: str, judgement=None):
     ident = IdentityResolver(index).resolve(req.email)
     rec = TemporalReconstructor(index).discover_cluster(ident, req.audit_at)
     evaluations = {rid: engine.evaluate(rid, tl.system_id, tl.category, tl.state,
-                                        tl.exposed_fields, treatment_hint=tl.treatment_hint)
+                                        tl.exposed_fields)
                    for rid, tl in rec.timelines.items()}
     # deterministic citation resolver over the mini dataset
     from src.planning.citations import CitationResolver

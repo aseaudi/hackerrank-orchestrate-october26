@@ -107,8 +107,7 @@ def build_dossier(req: DeletionRequest, identity: ResolvedIdentity,
     if not rec.timelines:
         lines.append("(no resources linked to this identity in evidence eligible at audit_at)")
     for rid, tl in sorted(rec.timelines.items()):
-        hint = f"  treatment_hint(deletion-worker activities): {tl.treatment_hint}" if tl.treatment_hint else ""
-        lines.append(f"* {rid}  system={tl.system_id}  category={tl.category}{hint}")
+        lines.append(f"* {rid}  system={tl.system_id}  category={tl.category}")
         if tl.latest_observation is not None:
             lines.append(f"  DERIVED STATE AT AUDIT: {tl.state.value}"
                          + (f"  exposed_fields={tl.exposed_fields}" if tl.exposed_fields else ""))

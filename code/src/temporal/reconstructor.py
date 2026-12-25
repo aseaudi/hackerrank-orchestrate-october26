@@ -152,17 +152,7 @@ class ResourceTimeline:
     latest_observation: Optional[Observation] = None
     state_evidence_id: str = ""
     conflict: bool = False
-    treatment_hint: str = ""   # operation type attempted by deletion workers (policy intent)
     notes: list[str] = field(default_factory=list)
-
-
-TREATMENT_BY_ACTIVITY = {
-    "DELETE_RECORD": "DELETE",
-    "ANONYMIZE_RECORD": "ANONYMIZE",
-    "REDACT_RECORD": "REDACT",
-    "DISABLE_DATA_FLOW": "DISABLE",
-    "BLOCK_RESTORE": "BLOCK",
-}
 
 
 @dataclass
@@ -364,12 +354,6 @@ class TemporalReconstructor:
             tl = ResourceTimeline(resource_id=resource_id, system_id=sys0,
                                   category=CATEGORY_BY_SYSTEM.get(sys0, ""))
             tl.activities = acts
-            hints = [TREATMENT_BY_ACTIVITY[a.event_type] for a in acts
-                     if a.source_system == "deletion_worker"
-                     and a.event_type in TREATMENT_BY_ACTIVITY]
-            if hints:
-                from collections import Counter
-                tl.treatment_hint = Counter(hints).most_common(1)[0][0]
             activity_state = self._risk_state_from_activities(
                 resource_id, tl.category, acts, None)
             if activity_state is not None:
@@ -389,11 +373,6 @@ class TemporalReconstructor:
         tl = ResourceTimeline(resource_id=resource_id, system_id=system, category=category)
         tl.activities = self.index.activities_for_resource(resource_id, before=audit_at)
         # policy-intent hint from deletion-worker activity operation types
-        hints = [TREATMENT_BY_ACTIVITY[a.event_type] for a in tl.activities
-                 if a.source_system == "deletion_worker" and a.event_type in TREATMENT_BY_ACTIVITY]
-        if hints:
-            from collections import Counter
-            tl.treatment_hint = Counter(hints).most_common(1)[0][0]
         states = []
         for ob in eligible:
             if ob.kind == ObservationKind.MENTION:
@@ -466,6 +445,11 @@ class TemporalReconstructor:
     def _category_for(self, eligible: list[Observation], system: str,
                       resource_id: str) -> str:
         for ob in eligible:
+            blob = (ob.excerpt + " " + " ".join(str(v) for v in ob.fields.values())).lower()
+            if system == "analytics_platform" and (
+                    "contact_lookup" in blob or "contact record" in blob or
+                    "email_opt_in" in blob):
+                return "MARKETING_PROFILE"
             rt = (ob.record_type or "").upper()
             if rt in ("USER_PROFILE", "SEARCH_INDEX_ENTRY", "ANALYTICS_PROFILE",
                       "SUPPORT_MESSAGE", "SUPPORT_ATTACHMENT", "USER_EXPORT", "DATA_FLOW",

@@ -63,6 +63,12 @@ def test_resource_family_categories_cover_secondary_systems():
     assert recon._category_for([], "notification_service", "email_delivery_19") == "EMAIL_DELIVERY_LOG"
 
 
+def test_analytics_contact_lookup_is_marketing_profile():
+    ob = _obs(ObservationKind.RECORD_PRESENT, "analytics_9914", "analytics_platform",
+              event="contact_lookup_completed", email_opt_in="true")
+    assert _recon([])._category_for([ob], "analytics_platform", "analytics_9914") == "MARKETING_PROFILE"
+
+
 def test_account_404_is_absent():
     r = _recon([_obs(ObservationKind.RECORD_ABSENT, "account_001", "account_service",
                      rows=0, http_status="404")])

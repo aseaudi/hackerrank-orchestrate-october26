@@ -89,9 +89,6 @@ compliant (verify PRESENT).
    - BACKUP_ARCHIVE: retained, but restore access must be blocked; restorable => violation \
 (REPORT_RESTORE_RISK).
    - DATA_FLOW connectors: enabled => violation (REPORT_ACTIVE_DATA_FLOW).
-   - treatment_hint (from deletion-worker activities) indicates the treatment class the \
-platform's policy assigned to the resource; use it to resolve category ambiguity (e.g. \
-an analytics-hosted contact record with hint DELETE is a marketing record).
    - Screenshots and documents are legitimate evidence. When a screenshot/document \
 clearly shows a resource (by its resource id) together with a direct identifier of the \
 case subject (name/email/phone/hash), the record is PRESENT and identifiable as of the \

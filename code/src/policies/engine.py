@@ -111,7 +111,7 @@ class PolicyEngine:
 
     def evaluate(self, resource_id: str, system_id: str, category: str,
                  state: ResourceState, exposed_fields: list[str],
-                 treatment_hint: str = "", fields: Optional[dict] = None,
+                 fields: Optional[dict] = None,
                  audit_at: Optional[datetime] = None) -> Evaluation:
         # Policy-intent override: the operation type a deletion worker attempted on a
         # resource reflects the treatment class the platform's policy assigned to it.
