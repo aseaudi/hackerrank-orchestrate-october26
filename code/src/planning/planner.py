@@ -109,17 +109,13 @@ class StepPlanner:
                     discrepancies.append(f"{rid}: LLM returned invalid state {j.state!r}; kept deterministic")
                 if j_state != det_state:
                     discrepancies.append(
-                        f"{rid}: LLM state {j_state.value} differs from deterministic {det_state.value}")
-                    state = j_state
-                    state_source = "llm"
-                    # re-evaluate policy under the corrected state
-                    new_ev = self.engine.evaluate(rid, tl.system_id, tl.category, state,
-                                                  tl.exposed_fields,
-                                                  treatment_hint=tl.treatment_hint)
-                    violation = new_ev.violation
-                    verify_op = new_ev.verify_op
-                    violated = violation is not None
-                elif bool(j.violated) != violated:
+                        f"{rid}: LLM state {j_state.value} differs from deterministic "
+                        f"{det_state.value}; kept deterministic")
+                    # The reconstructed state is evidence-derived and is the
+                    # authority for policy evaluation. An LLM state must not be
+                    # able to turn PRESENT/ACTIVE into ABSENT/DISABLED and evade
+                    # the no-false-COMPLETE safety gate.
+                if bool(j.violated) != violated:
                     discrepancies.append(
                         f"{rid}: LLM violated={j.violated} differs from deterministic {violated}")
                     if j.violated and not violated:

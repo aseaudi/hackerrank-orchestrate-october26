@@ -138,6 +138,27 @@ def test_llm_cannot_force_complete_over_violation(planner):
     assert any("forced INCOMPLETE" in d for d in plan.discrepancies)
 
 
+def test_llm_state_cannot_replace_deterministic_present_state(planner):
+    tl = _timeline("search_001", "search_service", "SEARCH_INDEX_ENTRY",
+                   ResourceState.PRESENT, ["email"])
+    evaluations = {"search_001": planner.engine.evaluate(
+        "search_001", tl.system_id, tl.category, tl.state, tl.exposed_fields)}
+    rec = _rec({"search_001": tl})
+    judgement = InvestigationJudgement(
+        status="COMPLETE", status_rationale="claimed deleted",
+        resource_judgements=[ResourceJudgement(
+            resource_id="search_001", state="ABSENT", violated=False)])
+
+    plan = planner.plan(_req(), _identity(), rec, evaluations, judgement)
+
+    resource = plan.resources[0]
+    assert resource.state == ResourceState.PRESENT
+    assert resource.state_source == "deterministic"
+    assert resource.violated
+    assert plan.status == "INCOMPLETE"
+    assert any("kept deterministic" in d for d in plan.discrepancies)
+
+
 def test_incomplete_steps_have_empty_evidence_for_remediation(planner):
     tls = {
         "search_001": _timeline("search_001", "search_service", "SEARCH_INDEX_ENTRY",
