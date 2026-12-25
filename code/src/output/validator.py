@@ -8,7 +8,8 @@ from pathlib import Path
 from ..ingestion.index import EvidenceIndex
 from ..models import (DeletionStatus, Phase, Step,
                       FINDING_OPERATIONS, REMEDIATION_OPERATIONS, VERIFICATION_OPERATIONS,
-                      PHASE_ORDER)
+                      PHASE_ORDER, FINDING_OP_ORDER, REMEDIATION_OP_ORDER,
+                      VERIFICATION_OP_ORDER)
 
 
 def validate_steps(status: str, steps: list, request, index: EvidenceIndex) -> list:
@@ -24,6 +25,15 @@ def validate_steps(status: str, steps: list, request, index: EvidenceIndex) -> l
     if status == DeletionStatus.COMPLETE.value and \
             not any(s.phase == Phase.VERIFICATION for s in steps):
         problems.append("COMPLETE case has no VERIFICATION steps")
+    if status == DeletionStatus.INCOMPLETE.value:
+        if not any(s.phase == Phase.FINDING for s in steps):
+            problems.append("INCOMPLETE case has no FINDING steps")
+        if not any(s.phase == Phase.REMEDIATION for s in steps):
+            problems.append("INCOMPLETE case has no REMEDIATION steps")
+        remediated = {s.resource_id for s in steps if s.phase == Phase.REMEDIATION}
+        verified = {s.resource_id for s in steps if s.phase == Phase.VERIFICATION}
+        for rid in sorted(remediated - verified):
+            problems.append(f"remediated resource {rid} lacks VERIFICATION step")
     for i, s in enumerate(steps, start=1):
         if s.step_no != i:
             problems.append(f"step_no {s.step_no} out of sequence (expected {i})")
@@ -35,6 +45,19 @@ def validate_steps(status: str, steps: list, request, index: EvidenceIndex) -> l
             problems.append(f"phase order violated at {s.operation}")
             break
         last_phase = po
+    phase_orders = {
+        Phase.FINDING: FINDING_OP_ORDER,
+        Phase.REMEDIATION: REMEDIATION_OP_ORDER,
+        Phase.VERIFICATION: VERIFICATION_OP_ORDER,
+    }
+    for phase, order in phase_orders.items():
+        previous = -1
+        for s in (step for step in steps if step.phase == phase):
+            current = order[s.operation]
+            if current < previous:
+                problems.append(f"{phase.value} operation order violated at {s.operation}")
+                break
+            previous = current
     for s in steps:
         if s.phase == Phase.FINDING:
             if not s.evidence_id:
@@ -62,7 +85,14 @@ def _evidence_ok(evidence_id: str, request, index: EvidenceIndex) -> bool:
             return False
         return ef.captured_at is not None and ef.captured_at <= request.audit_at
     if evidence_id.startswith(("activity_", "audit_")):
-        return True
+        if evidence_id.startswith("activity_"):
+            rows = getattr(index, "activities", [])
+            row = next((a for a in rows if a.activity_id == evidence_id), None)
+        else:
+            rows = getattr(index, "identity_changes", [])
+            row = next((a for a in rows if a.audit_id == evidence_id), None)
+        event_time = getattr(row, "event_time", None) if row is not None else None
+        return event_time is not None and event_time <= request.audit_at
     return False
 
 

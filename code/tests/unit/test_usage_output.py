@@ -52,6 +52,9 @@ def _steps():
         Step(step_no=2, phase=Phase.REMEDIATION, system_id="search_service",
              resource_id="search_001", operation="DELETE_RECORD", state="ABSENT",
              evidence_id=""),
+        Step(step_no=3, phase=Phase.VERIFICATION, system_id="search_service",
+             resource_id="search_001", operation="VERIFY_RECORD_ABSENT", state="ABSENT",
+             evidence_id=""),
     ]
 
 
