@@ -56,14 +56,14 @@ def test_latest_observed_wins():
     assert fid == "evidence_02" and how == "observed"  # latest eligible, not the after-audit one
 
 
-def test_text_mention_counts_as_observed():
+def test_text_mention_does_not_prove_resource_state():
     files = [_file("evidence_58", "2026-09-12T07:30:00+00:00", "support_platform")]
     obs = [_obs("evidence_58", datetime(2026, 9, 12, 7, 30, tzinfo=timezone.utc),
                 kind=ObservationKind.MENTION,
                 excerpt="Support reference CS-4827 / support_001 belongs to priya@x.com")]
     r = _resolver(files, obs)
     fid, how = r.resolve("support_001", "support_platform", AUDIT)
-    assert fid == "evidence_58" and how == "observed"
+    assert fid is None and how == "none"
 
 
 def test_absence_falls_back_to_latest_store_capture():
@@ -110,3 +110,13 @@ def test_delete_success_claim_is_not_an_activity_citation():
         )
     ]
     assert r.resolve_activity_fallback("account_001", AUDIT) is None
+
+
+def test_reference_token_in_another_record_is_not_state_citation():
+    files = [_file("evidence_70", "2026-09-10T00:00:00+00:00", "service_resource_export")]
+    obs = [_obs("evidence_70", datetime(2026, 9, 10, tzinfo=timezone.utc),
+                rid="search_001", system="search_service",
+                source_resource_id="account_001")]
+    r = _resolver(files, obs)
+    fid, how = r.resolve("account_001", "account_service", AUDIT)
+    assert fid is None and how == "none"

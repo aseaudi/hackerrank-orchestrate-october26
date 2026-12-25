@@ -84,9 +84,11 @@ class CitationResolver:
         for meta in self._meta.values():
             if meta.captured_at is None or meta.captured_at > audit_at:
                 continue
-            if resource_id in meta.resource_tokens:
+            # A citation must point to the observation that established the
+            # resource state, not a source_resource_id or unrelated text token.
+            if resource_id in meta.structured_resources:
                 observed.append((meta.captured_at,
-                                 0 if resource_id in meta.structured_resources else 1,
+                                 0,
                                  meta.file_id))
         if observed:
             observed.sort(key=lambda x: (x[0], -x[1], x[2]))
