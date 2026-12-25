@@ -59,9 +59,27 @@ class IdentityResolver:
             return ResolvedIdentity(user_id="", resolution_how="unresolved",
                                     historical_emails=[email_l])
         row = self.index.identities[uid]
-        changes = [ch for ch in self._changes_by_user.get(uid, [])
+        all_changes = self._changes_by_user.get(uid, [])
+        changes = [ch for ch in all_changes
                    if audit_at is None or ch.event_time <= audit_at]
         changes.sort(key=lambda c: c.event_time)
+        as_of = {
+            "email": norm_email(row["email"]),
+            "phone": norm_phone(row["phone"]),
+            "email_hash": row["email_hash"].lower(),
+        }
+        if audit_at is not None:
+            # Roll the snapshot back over changes made after the cutoff so
+            # post-audit identifier values never leak into the investigation.
+            later = sorted((ch for ch in all_changes if ch.event_time > audit_at),
+                           key=lambda c: c.event_time, reverse=True)
+            for ch in later:
+                if ch.field_name == "email":
+                    as_of["email"] = norm_email(ch.old_value)
+                elif ch.field_name == "phone":
+                    as_of["phone"] = norm_phone(ch.old_value)
+                elif ch.field_name == "email_hash":
+                    as_of["email_hash"] = ch.old_value.lower()
         hist_emails: list[str] = []
         hist_phones: list[str] = []
         hist_hashes: list[str] = []
@@ -78,13 +96,15 @@ class IdentityResolver:
                 for v in (ch.old_value, ch.new_value):
                     if v and v.lower() not in hist_hashes:
                         hist_hashes.append(v.lower())
-        # the requested email itself may be historical and differ from current
-        if email_l not in hist_emails:
+        # The requested email itself may be historical and differ from current.
+        # Only admit it as an audit-time identifier when it was valid at
+        # audit_at — never a value first adopted after the cutoff.
+        if email_l not in hist_emails and (audit_at is None or email_l == as_of["email"]):
             hist_emails.append(email_l)
         identifiers = {
-            norm_email(row["email"]),
-            norm_phone(row["phone"]),
-            row["email_hash"].lower(),
+            as_of["email"],
+            as_of["phone"],
+            as_of["email_hash"],
             uid,
         }
         identifiers.update(hist_emails)
@@ -93,9 +113,9 @@ class IdentityResolver:
         return ResolvedIdentity(
             user_id=uid,
             name=row["name"],
-            current_email=norm_email(row["email"]),
-            current_phone=norm_phone(row["phone"]),
-            current_email_hash=row["email_hash"].lower(),
+            current_email=as_of["email"],
+            current_phone=as_of["phone"],
+            current_email_hash=as_of["email_hash"],
             historical_emails=hist_emails,
             historical_phones=hist_phones,
             historical_email_hashes=hist_hashes,

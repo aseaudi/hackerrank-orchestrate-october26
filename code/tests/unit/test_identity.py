@@ -93,6 +93,46 @@ def test_duplicate_current_email_uses_latest_snapshot():
     assert ident.user_id == "user_02"
 
 
+def test_no_cutoff_keeps_snapshot(resolver):
+    ident = resolver.resolve("final@x.com")
+    assert ident.current_email == "final@x.com"
+    assert ident.current_phone == "1555111"
+    assert ident.current_email_hash == "ccc"
+
+
+def test_cutoff_after_all_changes_keeps_snapshot(resolver):
+    ident = resolver.resolve("final@x.com", audit_at=datetime(2025, 7, 1, tzinfo=timezone.utc))
+    assert ident.current_email == "final@x.com"
+    assert ident.current_phone == "1555111"
+    assert ident.current_email_hash == "ccc"
+
+
+def test_snapshot_rolled_back_to_audit_cutoff(resolver):
+    # audit_02 (email new->final, 2025-06-01), audit_03 (phone) and audit_04
+    # (hash) are all after the cutoff and must be rolled back.
+    ident = resolver.resolve("final@x.com", audit_at=datetime(2025, 2, 1, tzinfo=timezone.utc))
+    assert ident.current_email == "new@x.com"
+    assert ident.current_phone == "1555000"
+    assert ident.current_email_hash == "aaa"
+    # the post-cutoff snapshot email must not become a search identifier
+    assert "final@x.com" not in ident.all_identifiers
+    assert "new@x.com" in ident.all_identifiers
+
+
+def test_rollback_walks_chained_changes(resolver):
+    # both email changes are after the cutoff: roll back through the whole chain
+    ident = resolver.resolve("final@x.com", audit_at=datetime(2024, 12, 1, tzinfo=timezone.utc))
+    assert ident.current_email == "old@x.com"
+
+
+def test_post_cutoff_requested_email_not_admitted(resolver):
+    # final@x.com only exists after 2025-06-01; at an earlier cutoff it is a
+    # future value and must not be appended as a historical identifier
+    ident = resolver.resolve("final@x.com", audit_at=datetime(2025, 5, 1, tzinfo=timezone.utc))
+    assert "final@x.com" not in ident.historical_emails
+    assert "final@x.com" not in ident.all_identifiers
+
+
 def test_historical_email_uses_latest_matching_change():
     changes = [
         IdentityChange(audit_id="audit_old", user_id="user_01",
