@@ -144,7 +144,6 @@ Your `code.zip` must include `evaluation/evaluation_report.md` containing:
 | --- | --- |
 | `code.zip` | Runnable solution, prompts, configuration, README, and `evaluation/` folder |
 | `output.csv` | One answer row for every request |
-| `chat_transcript` | Transcript showing how the system was developed or used |
 | AI interview | Explanation of the approach and evaluation |
 
 ### Token Usage and Cost Analysis
