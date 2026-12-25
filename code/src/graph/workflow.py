@@ -10,6 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from ..agents.classifier import classify_request
 from ..agents.investigator import InvestigatorAgent, InvestigationJudgement
 from ..config import AppConfig
+from ..identity.resolver import IdentityResolver
 from ..ingestion.index import EvidenceIndex
 from ..llm.client import LLMClient, LLMParseError, LLMProviderError
 from ..models import (CaseResult, DeletionRequest, DeletionStatus, Phase, Step)
@@ -49,6 +50,9 @@ class WorkflowDeps:
         self.planner = StepPlanner(self.engine, self.citations)
         self.reconstructor = TemporalReconstructor(index)
         self.investigator = InvestigatorAgent(client, index, self.engine)
+        # resolve() is read-only, so one resolver is safely shared across
+        # batch worker threads; building it per case re-indexed every row.
+        self.identity_resolver = IdentityResolver(index)
 
 
 def build_graph(deps: WorkflowDeps):
@@ -76,10 +80,8 @@ def build_graph(deps: WorkflowDeps):
         return "resolve_identity"
 
     def resolve_identity_node(state: CaseGraphState) -> CaseGraphState:
-        from ..identity.resolver import IdentityResolver
         req: DeletionRequest = state["request"]
-        resolver = IdentityResolver(deps.index)
-        identity = resolver.resolve(req.email, audit_at=req.audit_at)
+        identity = deps.identity_resolver.resolve(req.email, audit_at=req.audit_at)
         diags = dict(state.get("diagnostics", {}))
         diags["identity"] = {
             "user_id": identity.user_id, "how": identity.resolution_how,
@@ -99,7 +101,14 @@ def build_graph(deps: WorkflowDeps):
         return {"rec": rec, "diagnostics": diags}
 
     def route_after_identity(state: CaseGraphState) -> str:
-        return "gather_evidence" if state["identity"].user_id else "fail_case"
+        if state["identity"].user_id:
+            return "gather_evidence"
+        if state.get("authorizes_deletion") is None:
+            # Classification failed and the subject is unresolved: continue with
+            # an empty cluster so the investigator can still judge applicability
+            # from the request text before the case fails.
+            return "gather_evidence"
+        return "fail_case"
 
     def evaluate_policy_node(state: CaseGraphState) -> CaseGraphState:
         rec = state["rec"]
@@ -169,6 +178,10 @@ def build_graph(deps: WorkflowDeps):
     def route_after_investigate(state: CaseGraphState) -> str:
         if state.get("authorizes_deletion") is False:
             return "finalize_not_applicable"
+        if not state["identity"].user_id:
+            # Unresolved subject: no grounded steps can be planned; only the
+            # applicability check above could have produced NOT_APPLICABLE.
+            return "fail_case"
         if state.get("judgement") is None and state.get("authorizes_deletion") is None:
             return "fail_case"
         return "plan_steps"

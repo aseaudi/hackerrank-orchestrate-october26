@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ from src.batch import BatchRunner
 from src.config import AppConfig
 from src.graph.workflow import WorkflowDeps, build_graph, run_case
 from src.ingestion.index import EvidenceIndex
-from src.models import DeletionStatus, Phase
+from src.models import DeletionRequest, DeletionStatus, Phase
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from conftest import MockLLM  # noqa: E402
@@ -103,6 +104,51 @@ def test_graph_investigation_parse_error_records_error(deps, index, mock_llm):
     assert "case_crashed" not in (result.error or "")
     assert result.error and "investigation_failed" in result.error
     assert any(s.phase == Phase.FINDING for s in result.steps)
+
+
+def _unresolvable_request(case_id: str, text: str) -> DeletionRequest:
+    return DeletionRequest(
+        case_id=case_id, email=f"unknown-{case_id}@nowhere.example",
+        requested_at=datetime(2026, 7, 1, tzinfo=timezone.utc),
+        reported_status="NOT_STARTED",
+        reported_at=datetime(2026, 7, 2, tzinfo=timezone.utc),
+        audit_at=datetime(2026, 7, 3, tzinfo=timezone.utc),
+        request_text=text)
+
+
+def test_graph_unresolved_identity_classification_failure_checks_applicability(
+        deps, index, mock_llm):
+    """Classification failure + unresolved identity must not skip the applicability
+    check: a non-deletion request finalizes NOT_APPLICABLE instead of failing."""
+    mock_llm.raise_on = {"classify_request"}
+    mock_llm.structured_fn = lambda node, schema, prompt: (
+        schema(authorizes_deletion=False, status="INCOMPLETE",
+               status_rationale="not a deletion request", resource_judgements=[],
+               coverage_concerns=[], evidence_requests=[])
+        if node == "investigate" else None)
+    req = _unresolvable_request("case_unres_na",
+                                "Please email me a copy of my last invoices.")
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.NOT_APPLICABLE
+    assert result.steps == []
+    assert any(c["node"] == "investigate" for c in mock_llm.calls)
+
+
+def test_graph_unresolved_identity_deletion_request_fails_loudly(deps, index, mock_llm):
+    """Same path, but a real deletion request with no resolvable subject: fail for
+    manual review; never fabricate NOT_APPLICABLE or steps."""
+    mock_llm.raise_on = {"classify_request"}
+    # default mock investigator confirms authorizes_deletion=True
+    req = _unresolvable_request("case_unres_del",
+                                "Please delete my account and all my personal data.")
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.steps == []
+    err = result.error or ""
+    assert "classification_failed" in err and "identity_unresolved" in err
+    assert diags.get("manual_review") is True
 
 
 def test_batch_runner_resume_and_isolation(deps, index, mock_llm, tmp_path):
