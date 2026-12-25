@@ -68,6 +68,18 @@ RISK_ACTIVITY_TYPES = {
     "RESTORE_BACKUP", "DISABLE_DATA_FLOW", "BLOCK_RESTORE",
 }
 
+# A deletion-worker / service operation type records the treatment class the
+# platform's policy assigned to a resource (the policy-intent override described
+# in PolicyEngine.evaluate). Control ops (CHECK_*, DISABLE_DATA_FLOW,
+# BLOCK_RESTORE) belong to the DATA_FLOW / BACKUP_ARCHIVE lifecycle logic and are
+# deliberately absent: they are not treatment classes.
+POLICY_INTENT_TREATMENT = {
+    "DELETE_RECORD": "DELETE",
+    "REDACT_RECORD": "REDACT",
+    "ANONYMIZE_RECORD": "ANONYMIZE",
+    "RETAIN_RECORD": "RETAIN",
+}
+
 CATEGORY_BY_SYSTEM = {
     "account_service": "USER_PROFILE",
     "search_service": "SEARCH_INDEX_ENTRY",
@@ -152,6 +164,7 @@ class ResourceTimeline:
     latest_observation: Optional[Observation] = None
     state_evidence_id: str = ""
     conflict: bool = False
+    policy_intent: Optional[str] = None   # treatment class from worker/service op-type
     notes: list[str] = field(default_factory=list)
 
 
@@ -360,6 +373,7 @@ class TemporalReconstructor:
                                   category=CATEGORY_BY_FAMILY.get(
                                       fam0, CATEGORY_BY_SYSTEM.get(sys0, "")))
             tl.activities = acts
+            tl.policy_intent = self._policy_intent(acts)
             activity_state = self._risk_state_from_activities(
                 resource_id, tl.category, acts, None)
             if activity_state is not None:
@@ -379,6 +393,7 @@ class TemporalReconstructor:
         tl = ResourceTimeline(resource_id=resource_id, system_id=system, category=category)
         tl.activities = self.index.activities_for_resource(resource_id, before=audit_at)
         # policy-intent hint from deletion-worker activity operation types
+        tl.policy_intent = self._policy_intent(tl.activities)
         states = []
         for ob in eligible:
             if ob.kind == ObservationKind.MENTION:
@@ -407,6 +422,23 @@ class TemporalReconstructor:
             if activity_state is not None:
                 tl.state, tl.state_evidence_id = activity_state
         return tl
+
+    @staticmethod
+    def _policy_intent(activities: list[ActivityRow]) -> Optional[str]:
+        """The treatment class the platform assigned, from the latest activity whose
+        operation type carries a treatment (DELETE/REDACT/ANONYMIZE/RETAIN_RECORD).
+        Activities are already audit-cutoff filtered by the caller; control ops are
+        excluded by POLICY_INTENT_TREATMENT."""
+        latest_time: Optional[datetime] = None
+        treatment: Optional[str] = None
+        for act in activities:
+            mapped = POLICY_INTENT_TREATMENT.get(act.event_type)
+            if mapped is None:
+                continue
+            if latest_time is None or act.event_time > latest_time:
+                latest_time = act.event_time
+                treatment = mapped
+        return treatment
 
     @staticmethod
     def _risk_state_from_activities(resource_id: str, category: str,

@@ -178,7 +178,8 @@ def _dry_run(index: EvidenceIndex, requests, args) -> int:
             ev = engine.evaluate(rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
                                  fields=(tl.latest_observation.fields
                                          if tl.latest_observation else {}),
-                                 audit_at=req.audit_at)
+                                 audit_at=req.audit_at,
+                                 policy_intent=tl.policy_intent)
             if not ev.satisfied and ev.violation:
                 stats["violations"] += 1
     print(json.dumps(stats, indent=2))

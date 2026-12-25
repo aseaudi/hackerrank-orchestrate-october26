@@ -130,7 +130,8 @@ def build_graph(deps: WorkflowDeps):
             evaluations[rid] = deps.engine.evaluate(
                 rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
                 fields=(tl.latest_observation.fields if tl.latest_observation else {}),
-                audit_at=state["request"].audit_at)
+                audit_at=state["request"].audit_at,
+                policy_intent=tl.policy_intent)
         diags = dict(state.get("diagnostics", {}))
         diags["policy"] = {rid: {"category": tl.category, "state": tl.state.value,
                                  "satisfied": ev.satisfied,
@@ -175,7 +176,8 @@ def build_graph(deps: WorkflowDeps):
                     timeline.exposed_fields,
                     fields=(timeline.latest_observation.fields
                             if timeline.latest_observation else {}),
-                    audit_at=req.audit_at)
+                    audit_at=req.audit_at,
+                    policy_intent=timeline.policy_intent)
                 added.append(rid)
             if added:
                 diags["tool_discovered_resources"] = sorted(added)

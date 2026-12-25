@@ -329,3 +329,43 @@ def test_sync_after_delete_marks_recreation_risk():
     tl = TemporalReconstructor(FakeIndex([], activities))._build_timeline("analytics_001", AUDIT)
     assert tl.state == ResourceState.PRESENT
     assert tl.state_evidence_id == "activity_sync"
+
+
+def _act(event_type, rid="account_001",
+         t=datetime(2026, 9, 1, tzinfo=timezone.utc)):
+    return ActivityRow(activity_id=f"activity_{rid}_{event_type}", event_time=t,
+                       event_type=event_type, source_system="deletion_worker",
+                       target_system="account_service", resource_id=rid,
+                       reported_result="SUCCESS", details="")
+
+
+def test_policy_intent_picks_latest_treatment_op():
+    acts = [_act("REDACT_RECORD", t=datetime(2026, 9, 1, tzinfo=timezone.utc)),
+            _act("DELETE_RECORD", t=datetime(2026, 9, 3, tzinfo=timezone.utc)),
+            _act("ANONYMIZE_RECORD", t=datetime(2026, 9, 5, tzinfo=timezone.utc))]
+    assert TemporalReconstructor._policy_intent(acts) == "ANONYMIZE"
+
+
+def test_policy_intent_ignores_control_and_non_treatment_ops():
+    acts = [_act("CHECK_DATA_FLOW"), _act("DISABLE_DATA_FLOW"), _act("BLOCK_RESTORE"),
+            _act("SYNC_RECORD"), _act("LINK_RESOURCE_IDENTITY")]
+    assert TemporalReconstructor._policy_intent(acts) is None
+
+
+def test_policy_intent_empty_is_none():
+    assert TemporalReconstructor._policy_intent([]) is None
+
+
+def test_timeline_exposes_policy_intent_from_retain_activity():
+    tl = _recon([], [_act("RETAIN_RECORD", rid="audit_record_1")])._build_timeline(
+        "audit_record_1", AUDIT)
+    assert tl is not None and tl.policy_intent == "RETAIN"
+
+
+def test_timeline_policy_intent_excludes_post_audit_activity():
+    early = _act("ANONYMIZE_RECORD", rid="analytics_1",
+                 t=datetime(2026, 9, 1, tzinfo=timezone.utc))
+    late = _act("DELETE_RECORD", rid="analytics_1",
+                t=datetime(2026, 9, 20, tzinfo=timezone.utc))  # after AUDIT (9/15)
+    tl = _recon([], [early, late])._build_timeline("analytics_1", AUDIT)
+    assert tl.policy_intent == "ANONYMIZE"

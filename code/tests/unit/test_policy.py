@@ -153,8 +153,59 @@ def test_retention_condition_uses_audit_cutoff():
     assert expired.violation is not None and expired.violation.remediation_op == "DELETE_RECORD"
 
 
+def test_missing_retention_horizon_conservatively_retains():
+    from datetime import datetime, timezone
+    policy = PolicyEngine(RULES)
+    # No retention_until evidence: the record cannot be proven to fall outside its
+    # retention period, so it is retained rather than falling through to DELETE.
+    ev = policy.evaluate(
+        "audit_record_1", "security_service", "SECURITY_AUDIT_LOG",
+        ResourceState.PRESENT, [], fields={"rows": "1"},
+        audit_at=datetime(2026, 9, 15, tzinfo=timezone.utc))
+    assert ev.required_action == "RETAIN"
+    assert ev.satisfied and ev.verify_op == "VERIFY_RECORD_PRESENT"
+
+
 def test_failed_redact_condition_falls_back_to_delete(engine):
     ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
                          ResourceState.PRESENT, ["requester_email"], fields={})
     assert ev.required_action == "DELETE"
     assert ev.violation is not None and ev.violation.remediation_op == "DELETE_RECORD"
+
+
+def test_policy_intent_retain_overrides_category_delete(engine):
+    ev = engine.evaluate("account_001", "account_service", "USER_PROFILE",
+                         ResourceState.PRESENT, ["email"], policy_intent="RETAIN")
+    assert ev.required_action == "RETAIN"
+    assert ev.satisfied and ev.verify_op == "VERIFY_RECORD_PRESENT"
+
+
+def test_policy_intent_redact_overrides_condition_fallback(engine):
+    # SUPPORT_MESSAGE falls back to DELETE when its REDACT condition fails, but a
+    # worker REDACT_RECORD op is the authoritative treatment class.
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"], fields={},
+                         policy_intent="REDACT")
+    assert ev.required_action == "REDACT"
+    assert ev.violation is not None and ev.violation.remediation_op == "REDACT_RECORD"
+
+
+def test_policy_intent_delete_overrides_retain_fallback(engine):
+    ev = engine.evaluate("support_002", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, [], policy_intent="DELETE")
+    assert ev.required_action == "DELETE"
+    assert ev.violation is not None and ev.violation.remediation_op == "DELETE_RECORD"
+
+
+def test_policy_intent_anonymize_overrides_category(engine):
+    ev = engine.evaluate("analytics_1", "analytics_platform", "ANALYTICS_PROFILE",
+                         ResourceState.PRESENT, ["email"], policy_intent="ANONYMIZE")
+    assert ev.required_action == "ANONYMIZE"
+    assert ev.violation is not None and ev.violation.remediation_op == "ANONYMIZE_RECORD"
+
+
+def test_policy_intent_none_preserves_existing_behavior(engine):
+    # default (no worker op) keeps category action + condition fallback
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"], fields={})
+    assert ev.required_action == "DELETE"  # fallback, unchanged by the new parameter
