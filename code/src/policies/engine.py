@@ -119,9 +119,6 @@ class PolicyEngine:
         # activity (e.g. an analytics-hosted contact record the worker tried to DELETE
         # is a marketing record, not an analytics profile to anonymize).
         fields = fields or {}
-        hint_action = {"DELETE": "DELETE", "ANONYMIZE": "ANONYMIZE",
-                       "REDACT": "REDACT"}.get(treatment_hint, "")
-
         rule = self.rule_for(category)
         if not self._condition_applies(rule, state, fields, audit_at):
             return Evaluation(resource_id, system_id, category, state, "NONE",
@@ -156,9 +153,6 @@ class PolicyEngine:
                               rationale="backup state not established by eligible evidence")
 
         required = rule.required_action if rule is not None else LIFECYCLE_ACTIONS.get(category)
-        if hint_action and required in ("DELETE", "ANONYMIZE", "REDACT") \
-                and required != hint_action:
-            required = hint_action
         if required is None:
             return Evaluation(resource_id, system_id, category, state, "UNKNOWN",
                               satisfied=True, rationale="no policy mapping; no action required")

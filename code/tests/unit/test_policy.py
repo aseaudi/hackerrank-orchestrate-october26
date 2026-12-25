@@ -122,13 +122,13 @@ def test_unknown_state_is_not_a_violation(engine):
     assert not ev.satisfied
 
 
-def test_treatment_hint_overrides_category_action(engine):
-    # analytics-hosted contact record the worker tried to DELETE -> marketing semantics
+def test_treatment_hint_cannot_override_category_action(engine):
+    # The worker's attempted operation is a claim about workflow intent, not policy.
     ev = engine.evaluate("analytics_9914", "analytics_platform", "ANALYTICS_PROFILE",
                          ResourceState.PRESENT, ["email_hash"], treatment_hint="DELETE")
-    assert ev.violation.finding_op == "REPORT_REMAINING_RECORD"
-    assert ev.violation.remediation_op == "DELETE_RECORD"
-    # consistent hint changes nothing
+    assert ev.required_action == "ANONYMIZE"
+    assert ev.violation.finding_op == "REPORT_EXPOSED_PII"
+    assert ev.violation.remediation_op == "ANONYMIZE_RECORD"
     ev2 = engine.evaluate("analytics_1", "analytics_platform", "ANALYTICS_PROFILE",
                           ResourceState.PRESENT, ["email"], treatment_hint="ANONYMIZE")
     assert ev2.violation.remediation_op == "ANONYMIZE_RECORD"
