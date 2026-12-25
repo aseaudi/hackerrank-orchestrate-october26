@@ -64,6 +64,11 @@ REFERENCE_FIELDS = ("customer_reference", "subject_reference", "user_id",
                     "customer_email", "owner_email", "requester_email",
                     "subject_selector", "subject_key")
 
+RISK_ACTIVITY_TYPES = {
+    "SYNC_RECORD", "CHECK_DATA_FLOW", "CHECK_RESTORE_ACCESS",
+    "RESTORE_BACKUP", "DISABLE_DATA_FLOW", "BLOCK_RESTORE",
+}
+
 CATEGORY_BY_SYSTEM = {
     "account_service": "USER_PROFILE",
     "search_service": "SEARCH_INDEX_ENTRY",
@@ -187,6 +192,18 @@ class TemporalReconstructor:
                      if a.event_type == "LINK_RESOURCE_IDENTITY"]
         link_resources = {a.resource_id for a in link_acts if a.resource_id}
 
+        # Activity rows can identify flow/restore resources that have no direct
+        # identifier in the initial evidence search. They are discovery hints
+        # only: the timeline still requires an eligible evidence observation to
+        # establish PRESENT/ACTIVE/BLOCKED/DISABLED state.
+        activity_resources: set[str] = set()
+        for act in self.index.activities_for_identifiers(idents, before=audit_at):
+            if act.event_type not in RISK_ACTIVITY_TYPES:
+                continue
+            if act.resource_id:
+                activity_resources.add(act.resource_id)
+            activity_resources.update(m.group(0) for m in RES_TOKEN_RE.finditer(act.details))
+
         # seed resources from eligible observations:
         #  - structured observations: structured + full-text tokens
         #  - mentions (documents/OCR): only tokens co-located with case identifiers
@@ -197,6 +214,7 @@ class TemporalReconstructor:
             else:
                 seeds |= resource_tokens(ob)
         seeds |= link_resources
+        seeds |= activity_resources
 
         # expansion pass 1: user references and case emails inside eligible observations
         known_users = {identity.user_id} if identity.user_id else set()

@@ -213,3 +213,33 @@ def test_cluster_does_not_expand_through_unrelated_user_reference():
 
     rec = recon.discover_cluster(IDENT, AUDIT)
     assert set(rec.timelines) == {"account_001"}
+
+
+def test_risk_activity_discovers_flow_and_restore_resources():
+    flow = _obs(ObservationKind.FIELD_VALUE, "data_flow_001", "integration_service",
+                enabled="true")
+    backup = _obs(ObservationKind.FIELD_VALUE, "backup_001", "backup_service",
+                  restore_allowed="true", archive_present="true")
+    activities = [
+        ActivityRow("activity_flow", AUDIT, "CHECK_DATA_FLOW", "deletion_worker",
+                    "integration_service", "data_flow_001", "SUCCESS",
+                    "data flow data_flow_001 for a@b.com remains enabled"),
+        ActivityRow("activity_backup", AUDIT, "CHECK_RESTORE_ACCESS", "deletion_worker",
+                    "backup_service", "backup_001", "SUCCESS",
+                    "archive backup_001 for a@b.com can still be restored"),
+    ]
+
+    class ActivityIndex(FakeIndex):
+        def observations_for_identifiers(self, idents, before=None):
+            return []
+
+        def observations_for_resource(self, rid, before=None):
+            return [ob for ob in (flow, backup) if ob.resource_id == rid]
+
+        def activities_for_identifiers(self, idents, before=None):
+            return activities
+
+    rec = TemporalReconstructor(ActivityIndex([flow, backup], activities)).discover_cluster(
+        IDENT, AUDIT)
+    assert rec.timelines["data_flow_001"].state == ResourceState.ACTIVE
+    assert rec.timelines["backup_001"].state == ResourceState.ACTIVE
