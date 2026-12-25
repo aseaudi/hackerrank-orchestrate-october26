@@ -14,6 +14,7 @@ from src.graph.workflow import WorkflowDeps, build_graph, run_case
 from src.ingestion.index import EvidenceIndex
 from src.models import DeletionRequest, DeletionStatus, Phase
 from src.output.validator import validate_steps
+from src.planning.planner import Plan
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from conftest import MockLLM  # noqa: E402
@@ -191,6 +192,25 @@ def test_graph_ungroundable_case_fails_for_manual_review(deps, index, mock_llm):
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
     assert result.error and "validation" in result.error
+    assert diags.get("manual_review") is True
+
+
+def test_graph_complete_without_verification_reinvestigates(deps, index, mock_llm):
+    """A COMPLETE plan with no steps is a status-shaped failure: it must earn
+    one more model call via reinvestigate before the bounded repair/fail path
+    takes over. The validator reports it as "COMPLETE case has no steps"
+    (empty lists short-circuit), so the router must match that phrasing."""
+    deps.planner.plan = lambda *a, **kw: Plan(status="COMPLETE", steps=[])
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    # initial investigation plus exactly one reinvestigation round
+    assert sum(1 for c in mock_llm.calls if c["node"] == "investigate") == 2
+    # the defective plan survives repair, so the case fails explicitly
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.steps == []
+    assert "COMPLETE case has no steps" in (result.error or "")
     assert diags.get("manual_review") is True
 
 

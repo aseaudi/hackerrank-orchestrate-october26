@@ -245,11 +245,16 @@ def build_graph(deps: WorkflowDeps):
     def route_after_validate(state: CaseGraphState) -> str:
         errors = state.get("errors", [])
         validation_errors = [e for e in errors if e.startswith("validation:")]
-        # Only a status-shaped validation failure merits another model call.
-        # Citation, ordering, and empty-finding failures are deterministic and
-        # go through the local repair node instead.
+        # Only a status-shaped validation failure merits another model call:
+        # COMPLETE claimed without verification proof. The validator
+        # short-circuits an empty step list as "COMPLETE case has no steps";
+        # the planner otherwise emits only VERIFICATION steps for COMPLETE, so
+        # match both phrasings. Citation, ordering, and empty-finding failures
+        # are deterministic and go through the local repair node instead.
         llm_status_failure = any(
-            "COMPLETE case has no VERIFICATION" in e for e in validation_errors)
+            "COMPLETE case has no VERIFICATION" in e
+            or "COMPLETE case has no steps" in e
+            for e in validation_errors)
         if validation_errors and llm_status_failure and \
                 state.get("retry_count", 0) <= 1 and state.get("judgement") is not None:
             return "reinvestigate"
