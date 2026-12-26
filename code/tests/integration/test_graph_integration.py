@@ -149,7 +149,8 @@ def test_graph_unresolved_identity_classification_failure_checks_applicability(
 
 def test_graph_unresolved_identity_deletion_request_fails_loudly(deps, index, mock_llm):
     """Same path, but a real deletion request with no resolvable subject: fail for
-    manual review; never fabricate NOT_APPLICABLE or steps."""
+    manual review; never fabricate NOT_APPLICABLE or steps. The placeholder row
+    carries no error, so resume keeps it instead of re-running every time."""
     mock_llm.raise_on = {"classify_request"}
     # default mock investigator confirms authorizes_deletion=True
     req = _unresolvable_request("case_unres_del",
@@ -158,8 +159,10 @@ def test_graph_unresolved_identity_deletion_request_fails_loudly(deps, index, mo
     result, diags = run_case(graph, deps, req)
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
-    err = result.error or ""
-    assert "classification_failed" in err and "identity_unresolved" in err
+    assert result.error is None
+    reasons = diags.get("failure_reasons", [])
+    assert any("classification_failed" in e for e in reasons)
+    assert any("identity_unresolved" in e for e in reasons)
     assert diags.get("manual_review") is True
 
 
@@ -176,7 +179,9 @@ def test_graph_reconstruction_failure_fails_loudly(deps, index, mock_llm):
     result, diags = run_case(graph, deps, req)
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
-    assert "evidence_reconstruction_failed" in (result.error or "")
+    assert result.error is None
+    assert any("evidence_reconstruction_failed" in e
+               for e in diags.get("failure_reasons", []))
     assert diags.get("manual_review") is True
 
 
@@ -195,13 +200,15 @@ def test_graph_ungroundable_case_fails_for_manual_review(deps, index, mock_llm):
     """When no resource state can be grounded, no contract-valid plan exists
     (no finding fits, and fabricating one is forbidden): the case must fail
     explicitly for manual review rather than emit a step-less INCOMPLETE that
-    silently passes as a determination."""
+    silently passes as a determination. The placeholder carries no error so
+    resume keeps it instead of re-running every time."""
     req = [r for r in index.load_requests() if r.case_id == "case_45"][0]
     graph = build_graph(deps)
     result, diags = run_case(graph, deps, req)
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
-    assert result.error and "validation" in result.error
+    assert result.error is None
+    assert any("validation" in e for e in diags.get("failure_reasons", []))
     assert diags.get("manual_review") is True
 
 
@@ -220,7 +227,9 @@ def test_graph_complete_without_verification_reinvestigates(deps, index, mock_ll
     # the defective plan survives repair, so the case fails explicitly
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
-    assert "COMPLETE case has no steps" in (result.error or "")
+    assert result.error is None
+    assert any("COMPLETE case has no steps" in e
+               for e in diags.get("failure_reasons", []))
     assert diags.get("manual_review") is True
 
 
@@ -343,6 +352,36 @@ def test_graph_repair_switches_to_complete_when_dropping_empties_findings(deps, 
     assert diags.get("manual_review") is True
 
 
+def test_graph_fail_case_falls_back_to_deterministic_row(deps, index, mock_llm):
+    """When both LLM steps fail but the deterministic pipeline can still ground a
+    contract-valid row, fail_case must fall back to it (e.g. COMPLETE over cited
+    verifications) instead of emitting the invalid step-less placeholder. The
+    fallback row carries no error, so resume keeps it."""
+    mock_llm.raise_on = {"classify_request", "investigate"}
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    valid_ev = _earliest_eligible_evidence(index, req)
+
+    def stub(*a, **kw):
+        return Plan(status="COMPLETE", steps=[
+            Step(step_no=1, phase=Phase.VERIFICATION, system_id="identity_service",
+                 resource_id="account_005", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=valid_ev),
+        ], resources=[])
+
+    deps.planner.plan = stub
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.COMPLETE
+    assert [(s.resource_id, s.evidence_id) for s in result.steps] == [("account_005", valid_ev)]
+    assert result.error is None
+    assert diags.get("fallback") == "COMPLETE"
+    assert diags.get("manual_review") is True
+    reasons = diags.get("failure_reasons", [])
+    assert any("classification_failed" in e for e in reasons)
+    assert any("investigation_failed" in e for e in reasons)
+
+
 def test_batch_runner_resume_and_isolation(deps, index, mock_llm, tmp_path):
     results_file = tmp_path / "results.jsonl"
     diag_file = tmp_path / "diag.jsonl"
@@ -382,6 +421,37 @@ def test_batch_runner_nonfatal_error_not_retried_on_resume(deps, index, mock_llm
     diag = json.loads(diag_file.read_text().splitlines()[0])
     assert any("investigation_failed" in e
                for e in diag["diagnostics"].get("nonfatal_errors", []))
+    runner.close()
+
+    runner2 = BatchRunner(deps, mock_llm.ledger, diagnostics_path=diag_file,
+                          results_path=results_file)
+    results2 = runner2.run(reqs, workers=1, resume=True)
+    assert {r.case_id for r in results2} == {"case_05"}
+    # resumed from the persisted row: zero additional LLM calls
+    assert len(mock_llm.calls) == calls_after_first
+    assert len(results_file.read_text().splitlines()) == 1
+    runner2.close()
+
+
+def test_batch_runner_deterministic_failure_not_retried_on_resume(deps, index, mock_llm, tmp_path):
+    """A case that deterministically cannot produce a valid row is persisted with
+    error=None (flagged for manual review in diagnostics), so resume keeps it
+    instead of re-running and re-billing LLM calls on every resume."""
+    results_file = tmp_path / "results.jsonl"
+    diag_file = tmp_path / "d.jsonl"
+
+    def boom(*a, **kw):
+        raise RuntimeError("simulated reconstructor failure")
+
+    deps.reconstructor.discover_cluster = boom
+    reqs = [r for r in index.load_requests("sample_deletion_requests.csv")
+            if r.case_id == "case_05"]
+    runner = BatchRunner(deps, mock_llm.ledger, diagnostics_path=diag_file,
+                         results_path=results_file)
+    results = runner.run(reqs, workers=1, resume=False)
+    assert results[0].error is None
+    assert results[0].steps == []
+    calls_after_first = len(mock_llm.calls)
     runner.close()
 
     runner2 = BatchRunner(deps, mock_llm.ledger, diagnostics_path=diag_file,

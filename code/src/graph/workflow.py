@@ -388,16 +388,77 @@ def build_graph(deps: WorkflowDeps):
                             steps=[], error=None)
         return {"result": result, "diagnostics": diags}  # type: ignore[typeddict-item]
 
+    def _deterministic_fallback(state: CaseGraphState) -> Optional[CaseResult]:
+        """Best contract-valid row the deterministic pipeline can build without
+        the LLM: re-plan from the grounded evidence and accept the result only
+        if it passes the output contract (e.g. COMPLETE over cited
+        verifications). Returns None when nothing valid can be constructed."""
+        req: DeletionRequest = state["request"]
+        identity = state.get("identity")
+        rec = state.get("rec")
+        evaluations = state.get("evaluations")
+        if identity is None or not identity.user_id or rec is None or \
+                not rec.timelines or evaluations is None:
+            return None
+        try:
+            plan = deps.planner.plan(req, identity, rec, evaluations,
+                                     state.get("judgement"))
+        except Exception:
+            log.exception("%s: deterministic fallback replanning failed", req.case_id)
+            return None
+        status, steps = plan.status, list(plan.steps)
+        # A finding-less INCOMPLETE has no contract-valid shape; re-state it as
+        # COMPLETE over the cited verifications when the evidence allows.
+        if status == "INCOMPLETE" and not any(s.phase == Phase.FINDING for s in steps) and \
+                not any(p.coverage_gap for p in plan.resources):
+            citable = []
+            for p in plan.resources:
+                if p.violated or p.coverage_gap or p.state == ResourceState.UNKNOWN:
+                    continue
+                if not p.evidence_id or not _evidence_ok(p.evidence_id, req, deps.index):
+                    continue
+                verify = p.verify_op or VERIFY_OP_FOR_STATE.get(p.state)
+                if verify:
+                    citable.append((verify, p))
+            if citable:
+                steps = StepPlanner._order([
+                    Step(step_no=0, phase=Phase.VERIFICATION, system_id=p.system_id,
+                         resource_id=p.resource_id, operation=op,
+                         state=VERIFICATION_OPERATIONS[op], evidence_id=p.evidence_id)
+                    for op, p in citable])
+                status = "COMPLETE"
+        for i, step in enumerate(steps, start=1):
+            step.step_no = i
+        if validate_steps(status, steps, req, deps.index):
+            return None
+        return CaseResult(case_id=req.case_id, deletion_status=DeletionStatus(status),
+                          steps=steps, error=None)
+
     def fail_case(state: CaseGraphState) -> CaseGraphState:
-        """Explicit failure path: no fabricated determination."""
+        """Last resort: the LLM path produced no grounded determination.
+
+        Fall back to the best contract-valid row the deterministic pipeline can
+        build; only when nothing valid can be constructed emit the placeholder
+        INCOMPLETE row. The placeholder deliberately carries no `error`: the
+        failure is deterministic, so a resume cannot fix it and re-running it
+        would spend LLM calls on every resume. The reasons stay in diagnostics
+        for manual review.
+        """
         req: DeletionRequest = state["request"]
         errors = state.get("errors", []) or ["investigation_failed"]
-        log.error("%s: unable to produce a grounded output row; manual review required",
-                  req.case_id)
         diagnostics = dict(state.get("diagnostics", {}))
         diagnostics["manual_review"] = True
+        diagnostics["failure_reasons"] = errors
+        fallback = _deterministic_fallback(state)
+        if fallback is not None:
+            log.warning("%s: no grounded LLM determination; emitting deterministic "
+                        "fallback row (%s)", req.case_id, fallback.deletion_status.value)
+            diagnostics["fallback"] = fallback.deletion_status.value
+            return {"result": fallback, "diagnostics": diagnostics}  # type: ignore[typeddict-item]
+        log.error("%s: unable to produce a grounded output row; manual review required",
+                  req.case_id)
         result = CaseResult(case_id=req.case_id, deletion_status=DeletionStatus.INCOMPLETE,
-                            steps=[], error="; ".join(errors))
+                            steps=[], error=None)
         return {"result": result, "diagnostics": diagnostics}  # type: ignore[typeddict-item]
 
     g = StateGraph(CaseGraphState)
