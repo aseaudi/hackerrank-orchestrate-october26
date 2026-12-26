@@ -360,19 +360,33 @@ def build_graph(deps: WorkflowDeps):
         status = state.get("status", "INCOMPLETE")
         steps: list[Step] = state.get("steps", [])
         errors = state.get("errors", [])
-        result = CaseResult(
-            case_id=req.case_id,
-            deletion_status=DeletionStatus(status),
-            steps=steps,
-            error="; ".join(errors) if errors else None,
-        )
-        return {"result": result}  # type: ignore[typeddict-item]
+        diags = dict(state.get("diagnostics", {}))
+        # `error` is reserved for rows that are invalid or missing so resume
+        # only re-runs those: a non-fatal LLM failure that still produced a
+        # contract-valid row must not cost another run on every resume.
+        problems = validate_steps(status, steps, req, deps.index)
+        if problems:
+            diags["manual_review"] = True
+            result = CaseResult(case_id=req.case_id, deletion_status=DeletionStatus(status),
+                                steps=steps, error="; ".join(problems))
+            return {"result": result, "diagnostics": diags}  # type: ignore[typeddict-item]
+        if errors:
+            diags["nonfatal_errors"] = errors
+        result = CaseResult(case_id=req.case_id, deletion_status=DeletionStatus(status),
+                            steps=steps, error=None)
+        return {"result": result, "diagnostics": diags}  # type: ignore[typeddict-item]
 
     def finalize_not_applicable(state: CaseGraphState) -> CaseGraphState:
         req: DeletionRequest = state["request"]
+        errors = state.get("errors", [])
+        diags = dict(state.get("diagnostics", {}))
+        # NOT_APPLICABLE with empty steps is always contract-valid: keep the
+        # row error-free and record any non-fatal failures for audit only.
+        if errors:
+            diags["nonfatal_errors"] = errors
         result = CaseResult(case_id=req.case_id, deletion_status=DeletionStatus.NOT_APPLICABLE,
                             steps=[], error=None)
-        return {"result": result}  # type: ignore[typeddict-item]
+        return {"result": result, "diagnostics": diags}  # type: ignore[typeddict-item]
 
     def fail_case(state: CaseGraphState) -> CaseGraphState:
         """Explicit failure path: no fabricated determination."""

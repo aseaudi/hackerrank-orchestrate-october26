@@ -60,25 +60,30 @@ def test_graph_not_applicable(deps, index, mock_llm):
 
 
 def test_graph_llm_failure_records_error(deps, index, mock_llm):
-    """Investigation provider failure must be recorded, not fabricated."""
+    """Investigation provider failure must be recorded in diagnostics, not
+    fabricated, and must not mark the still-valid deterministic row as errored
+    (otherwise every resume re-runs it and burns LLM calls)."""
     mock_llm.raise_on = {"investigate"}
     req = [r for r in index.load_requests("sample_deletion_requests.csv")
            if r.case_id == "case_05"][0]
     graph = build_graph(deps)
     result, diags = run_case(graph, deps, req)
-    assert result.error and "investigation_failed" in result.error
+    assert result.error is None
+    assert any("investigation_failed" in e for e in diags.get("nonfatal_errors", []))
     # deterministic violation still produced a contract-valid plan
     assert any(s.phase == Phase.FINDING for s in result.steps)
 
 
 def test_graph_classification_failure_continues(deps, index, mock_llm):
-    """Classification failure is recorded; investigation can still judge applicability."""
+    """Classification failure is recorded in diagnostics; investigation can still
+    judge applicability and the valid row is not marked errored."""
     mock_llm.raise_on = {"classify_request"}
     req = [r for r in index.load_requests("sample_deletion_requests.csv")
            if r.case_id == "case_05"][0]
     graph = build_graph(deps)
     result, diags = run_case(graph, deps, req)
-    assert any("classification_failed" in e for e in (result.error or "").split("; "))
+    assert result.error is None
+    assert any("classification_failed" in e for e in diags.get("nonfatal_errors", []))
 
 
 def test_graph_classification_parse_error_continues(deps, index, mock_llm):
@@ -90,7 +95,7 @@ def test_graph_classification_parse_error_continues(deps, index, mock_llm):
     graph = build_graph(deps)
     result, diags = run_case(graph, deps, req)
     assert "case_crashed" not in (result.error or "")
-    assert any("classification_failed" in e for e in (result.error or "").split("; "))
+    assert any("classification_failed" in e for e in diags.get("nonfatal_errors", []))
     # the intended fallback ran: the investigator re-assessed the case
     assert any(c["node"] == "investigate" for c in mock_llm.calls)
     assert result.deletion_status == DeletionStatus.INCOMPLETE
@@ -98,14 +103,16 @@ def test_graph_classification_parse_error_continues(deps, index, mock_llm):
 
 
 def test_graph_investigation_parse_error_records_error(deps, index, mock_llm):
-    """A parse failure during investigation is recorded, not raised out of the graph."""
+    """A parse failure during investigation is recorded in diagnostics, not
+    raised out of the graph, and does not taint the valid deterministic row."""
     mock_llm.parse_error_on = {"investigate"}
     req = [r for r in index.load_requests("sample_deletion_requests.csv")
            if r.case_id == "case_05"][0]
     graph = build_graph(deps)
     result, diags = run_case(graph, deps, req)
     assert "case_crashed" not in (result.error or "")
-    assert result.error and "investigation_failed" in result.error
+    assert result.error is None
+    assert any("investigation_failed" in e for e in diags.get("nonfatal_errors", []))
     assert any(s.phase == Phase.FINDING for s in result.steps)
 
 
@@ -135,6 +142,8 @@ def test_graph_unresolved_identity_classification_failure_checks_applicability(
     result, diags = run_case(graph, deps, req)
     assert result.deletion_status == DeletionStatus.NOT_APPLICABLE
     assert result.steps == []
+    assert result.error is None  # valid row: must not be re-run on resume
+    assert any("classification_failed" in e for e in diags.get("nonfatal_errors", []))
     assert any(c["node"] == "investigate" for c in mock_llm.calls)
 
 
@@ -353,6 +362,35 @@ def test_batch_runner_resume_and_isolation(deps, index, mock_llm, tmp_path):
     assert len(results2) == 2
     assert len(results_file.read_text().splitlines()) == first_run_lines
     runner.close()
+    runner2.close()
+
+
+def test_batch_runner_nonfatal_error_not_retried_on_resume(deps, index, mock_llm, tmp_path):
+    """A case whose LLM call failed but still produced a contract-valid row must
+    keep error=None: resume must not re-run it and burn LLM calls again. Only
+    invalid/missing rows (error set) are retried."""
+    results_file = tmp_path / "results.jsonl"
+    diag_file = tmp_path / "d.jsonl"
+    mock_llm.raise_on = {"investigate"}
+    reqs = [r for r in index.load_requests("sample_deletion_requests.csv")
+            if r.case_id == "case_05"]
+    runner = BatchRunner(deps, mock_llm.ledger, diagnostics_path=diag_file,
+                         results_path=results_file)
+    results = runner.run(reqs, workers=1, resume=False)
+    assert results[0].error is None
+    calls_after_first = len(mock_llm.calls)
+    diag = json.loads(diag_file.read_text().splitlines()[0])
+    assert any("investigation_failed" in e
+               for e in diag["diagnostics"].get("nonfatal_errors", []))
+    runner.close()
+
+    runner2 = BatchRunner(deps, mock_llm.ledger, diagnostics_path=diag_file,
+                          results_path=results_file)
+    results2 = runner2.run(reqs, workers=1, resume=True)
+    assert {r.case_id for r in results2} == {"case_05"}
+    # resumed from the persisted row: zero additional LLM calls
+    assert len(mock_llm.calls) == calls_after_first
+    assert len(results_file.read_text().splitlines()) == 1
     runner2.close()
 
 
