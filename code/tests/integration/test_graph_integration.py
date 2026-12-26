@@ -200,14 +200,14 @@ def test_graph_ungroundable_case_fails_for_manual_review(deps, index, mock_llm):
     """When no resource state can be grounded, no contract-valid plan exists
     (no finding fits, and fabricating one is forbidden): the case must fail
     explicitly for manual review rather than emit a step-less INCOMPLETE that
-    silently passes as a determination. The placeholder carries no error so
-    resume keeps it instead of re-running every time."""
+    silently passes as a determination. The placeholder is flagged with error so
+    it surfaces for review instead of passing silently as a verdict."""
     req = [r for r in index.load_requests() if r.case_id == "case_45"][0]
     graph = build_graph(deps)
     result, diags = run_case(graph, deps, req)
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
-    assert result.error is None
+    assert result.error  # flagged for review, not a silent placeholder
     assert any("validation" in e for e in diags.get("failure_reasons", []))
     assert diags.get("manual_review") is True
 
@@ -227,7 +227,7 @@ def test_graph_complete_without_verification_reinvestigates(deps, index, mock_ll
     # the defective plan survives repair, so the case fails explicitly
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
-    assert result.error is None
+    assert result.error  # flagged for review, not a silent placeholder
     assert any("COMPLETE case has no steps" in e
                for e in diags.get("failure_reasons", []))
     assert diags.get("manual_review") is True
@@ -351,39 +351,32 @@ def test_graph_repair_blocks_restate_complete_over_uncited_violation(deps, index
     # the dropped violation is surfaced for manual review rather than hidden
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
-    assert result.error is None
+    assert result.error  # validation defect is flagged, not a silent placeholder
     assert diags.get("manual_review") is True
     assert any("account_005" in c for c in diags.get("coverage_concerns", []))
 
 
-def test_graph_fail_case_falls_back_to_deterministic_row(deps, index, mock_llm):
-    """When both LLM steps fail but the deterministic pipeline can still ground a
-    contract-valid row, fail_case must fall back to it (e.g. COMPLETE over cited
-    verifications) instead of emitting the invalid step-less placeholder. The
-    fallback row carries no error, so resume keeps it."""
+def test_graph_fail_case_unknown_applicability_emits_flagged_placeholder(deps, index, mock_llm):
+    """When both the classifier and the investigator fail, authorizes_deletion is
+    None: a deterministic deletion row could be wrong for a request that is really
+    an access, correction, or opt-out, so fail_case must not fabricate one. The
+    failure is transient (provider outage / rate limit), so the placeholder carries
+    error and resume retries it instead of skipping it permanently."""
     mock_llm.raise_on = {"classify_request", "investigate"}
     req = [r for r in index.load_requests("sample_deletion_requests.csv")
            if r.case_id == "case_05"][0]
-    valid_ev = _earliest_eligible_evidence(index, req)
-
-    def stub(*a, **kw):
-        return Plan(status="COMPLETE", steps=[
-            Step(step_no=1, phase=Phase.VERIFICATION, system_id="identity_service",
-                 resource_id="account_005", operation="VERIFY_RECORD_ABSENT",
-                 state="ABSENT", evidence_id=valid_ev),
-        ], resources=[])
-
-    deps.planner.plan = stub
     graph = build_graph(deps)
     result, diags = run_case(graph, deps, req)
-    assert result.deletion_status == DeletionStatus.COMPLETE
-    assert [(s.resource_id, s.evidence_id) for s in result.steps] == [("account_005", valid_ev)]
-    assert result.error is None
-    assert diags.get("fallback") == "COMPLETE"
-    assert diags.get("manual_review") is True
+    # no deletion row is fabricated while applicability is unknown
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.steps == []
+    assert diags.get("fallback") is None
+    # the transient LLM failure is flagged so resume retries it
+    assert result.error
     reasons = diags.get("failure_reasons", [])
     assert any("classification_failed" in e for e in reasons)
     assert any("investigation_failed" in e for e in reasons)
+    assert diags.get("manual_review") is True
 
 
 def test_batch_runner_resume_and_isolation(deps, index, mock_llm, tmp_path):
@@ -465,6 +458,31 @@ def test_batch_runner_deterministic_failure_not_retried_on_resume(deps, index, m
     # resumed from the persisted row: zero additional LLM calls
     assert len(mock_llm.calls) == calls_after_first
     assert len(results_file.read_text().splitlines()) == 1
+    runner2.close()
+
+
+def test_batch_runner_transient_failure_retried_on_resume(deps, index, mock_llm, tmp_path):
+    """A transient LLM failure (provider outage / rate limit) is flagged with
+    error, so resume re-runs the case instead of permanently skipping it - the
+    mirror of the deterministic-failure test, where error=None keeps the row."""
+    results_file = tmp_path / "results.jsonl"
+    diag_file = tmp_path / "d.jsonl"
+    mock_llm.raise_on = {"classify_request", "investigate"}
+    reqs = [r for r in index.load_requests("sample_deletion_requests.csv")
+            if r.case_id == "case_05"]
+    runner = BatchRunner(deps, mock_llm.ledger, diagnostics_path=diag_file,
+                         results_path=results_file)
+    results = runner.run(reqs, workers=1, resume=False)
+    assert results[0].error  # transient failure is flagged for retry
+    runner.close()
+
+    runner2 = BatchRunner(deps, mock_llm.ledger, diagnostics_path=diag_file,
+                          results_path=results_file)
+    results2 = runner2.run(reqs, workers=1, resume=True)
+    assert {r.case_id for r in results2} == {"case_05"}
+    # the errored case was re-run, so a second result row was appended
+    assert len(results_file.read_text().splitlines()) == 2
+    assert results2[0].error
     runner2.close()
 
 

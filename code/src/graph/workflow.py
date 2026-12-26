@@ -439,28 +439,45 @@ def build_graph(deps: WorkflowDeps):
     def fail_case(state: CaseGraphState) -> CaseGraphState:
         """Last resort: the LLM path produced no grounded determination.
 
-        Fall back to the best contract-valid row the deterministic pipeline can
-        build; only when nothing valid can be constructed emit the placeholder
-        INCOMPLETE row. The placeholder deliberately carries no `error`: the
-        failure is deterministic, so a resume cannot fix it and re-running it
-        would spend LLM calls on every resume. The reasons stay in diagnostics
-        for manual review.
+        Build a deterministic fallback row only when applicability is known:
+        when both the classifier and the investigator failed, authorizes_deletion
+        is None, and a deletion row could be wrong for a request that is really
+        an access, correction, or opt-out (which must be NOT_APPLICABLE). Emit
+        the placeholder INCOMPLETE row otherwise. Either way the row is flagged
+        for manual review in diagnostics; `error` decides whether resume retries.
         """
         req: DeletionRequest = state["request"]
         errors = state.get("errors", []) or ["investigation_failed"]
         diagnostics = dict(state.get("diagnostics", {}))
         diagnostics["manual_review"] = True
         diagnostics["failure_reasons"] = errors
-        fallback = _deterministic_fallback(state)
+
+        # Resume recovers from a transient LLM failure (provider outage, rate
+        # limit), so those keep `error` and are re-run. It cannot fix a genuinely
+        # deterministic defect - an unresolved subject or a failed reconstruction
+        # - so those stay error-free rather than being re-billed on every resume.
+        # Any other placeholder, including a validation defect the repair pass
+        # already exhausted, is flagged so it surfaces for review or retry.
+        deterministic = any(
+            "identity_unresolved" in e or "evidence_reconstruction_failed" in e
+            for e in errors
+        )
+        error = None if deterministic else "; ".join(errors)
+
+        # A deletion row is only grounded when the request is known to authorize
+        # deletion; with applicability unknown the placeholder is the honest row.
+        fallback = _deterministic_fallback(state) \
+            if state.get("authorizes_deletion") is not None else None
         if fallback is not None:
             log.warning("%s: no grounded LLM determination; emitting deterministic "
                         "fallback row (%s)", req.case_id, fallback.deletion_status.value)
             diagnostics["fallback"] = fallback.deletion_status.value
+            fallback.error = error
             return {"result": fallback, "diagnostics": diagnostics}  # type: ignore[typeddict-item]
         log.error("%s: unable to produce a grounded output row; manual review required",
                   req.case_id)
         result = CaseResult(case_id=req.case_id, deletion_status=DeletionStatus.INCOMPLETE,
-                            steps=[], error=None)
+                            steps=[], error=error)
         return {"result": result, "diagnostics": diagnostics}  # type: ignore[typeddict-item]
 
     g = StateGraph(CaseGraphState)
