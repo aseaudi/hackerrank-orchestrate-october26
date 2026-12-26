@@ -456,23 +456,35 @@ def build_graph(deps: WorkflowDeps):
         # limit), so those keep `error` and are re-run. It cannot fix a genuinely
         # deterministic defect - an unresolved subject or a failed reconstruction
         # - so those stay error-free rather than being re-billed on every resume.
-        # Any other placeholder, including a validation defect the repair pass
-        # already exhausted, is flagged so it surfaces for review or retry.
+        # A deterministic defect only makes the row permanent when the unknown
+        # applicability is not itself a transient failure: if the classifier or
+        # investigator also failed, a re-run could still settle applicability
+        # (e.g. NOT_APPLICABLE), so the row keeps `error`. Any other placeholder,
+        # including a validation defect the repair pass already exhausted, is
+        # flagged so it surfaces for review or retry.
+        transient = any(
+            "classification_failed" in e or "investigation_failed" in e
+            for e in errors
+        )
+        authorizes_known = state.get("authorizes_deletion") is not None
         deterministic = any(
             "identity_unresolved" in e or "evidence_reconstruction_failed" in e
             for e in errors
-        )
+        ) and (not transient or authorizes_known)
         error = None if deterministic else "; ".join(errors)
 
         # A deletion row is only grounded when the request is known to authorize
         # deletion; with applicability unknown the placeholder is the honest row.
-        fallback = _deterministic_fallback(state) \
-            if state.get("authorizes_deletion") is not None else None
+        fallback = _deterministic_fallback(state) if authorizes_known else None
         if fallback is not None:
             log.warning("%s: no grounded LLM determination; emitting deterministic "
                         "fallback row (%s)", req.case_id, fallback.deletion_status.value)
             diagnostics["fallback"] = fallback.deletion_status.value
-            fallback.error = error
+            # The fallback row passed the output contract, so it is a valid row:
+            # keep it error-free (resume must not re-run a valid row) unless a
+            # transient LLM failure means a re-run could replace it with a
+            # grounded determination.
+            fallback.error = "; ".join(errors) if transient else None
             return {"result": fallback, "diagnostics": diagnostics}  # type: ignore[typeddict-item]
         log.error("%s: unable to produce a grounded output row; manual review required",
                   req.case_id)

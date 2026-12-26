@@ -379,6 +379,30 @@ def test_graph_fail_case_unknown_applicability_emits_flagged_placeholder(deps, i
     assert diags.get("manual_review") is True
 
 
+def test_graph_transient_failures_with_unresolved_identity_are_retried(deps, index, mock_llm):
+    """Classification failed + identity unresolved + investigation failed: the
+    identity_unresolved error alone would mark the row permanent, but
+    applicability is unknown only because of the transient LLM failures and a
+    re-run could still settle it (e.g. NOT_APPLICABLE for a non-deletion
+    request). The placeholder must keep error so resume retries it."""
+    mock_llm.raise_on = {"classify_request", "investigate"}
+    req = _unresolvable_request("case_transient_unres",
+                                "Please delete my account and all my personal data.")
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.steps == []
+    # applicability unknown: no deletion row is fabricated
+    assert diags.get("fallback") is None
+    # transient failures + unresolved subject must not be treated as permanent
+    assert result.error
+    reasons = diags.get("failure_reasons", [])
+    assert any("classification_failed" in e for e in reasons)
+    assert any("identity_unresolved" in e for e in reasons)
+    assert any("investigation_failed" in e for e in reasons)
+    assert diags.get("manual_review") is True
+
+
 def test_batch_runner_resume_and_isolation(deps, index, mock_llm, tmp_path):
     results_file = tmp_path / "results.jsonl"
     diag_file = tmp_path / "diag.jsonl"
