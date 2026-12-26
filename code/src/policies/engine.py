@@ -107,7 +107,11 @@ class PolicyEngine:
                 return str(active).lower() not in {"false", "0", "no", "expired"}
             if status:
                 return status not in {"inactive", "expired", "released", "closed"}
-            return False
+            # A legal hold is a preservation obligation: only explicit evidence
+            # that the hold is inactive releases it. Missing hold fields cannot
+            # prove the hold is over, so the condition conservatively holds and
+            # the record is retained rather than falling through to DELETE.
+            return True
         if "attributable" in condition:
             # A clean terminal state still needs its evidence-backed verification;
             # only an explicit absent record makes the attribution condition moot.
@@ -115,7 +119,11 @@ class PolicyEngine:
         if "shared" in condition:
             shared = fields.get("shared_context", fields.get("shared", None))
             if shared is None:
-                return False
+                # Missing shared-context evidence cannot prove the conversation
+                # is free of shared customer/agent/order context, so the
+                # condition conservatively holds and the record keeps its
+                # REDACT treatment rather than falling through to DELETE.
+                return True
             return str(shared).lower() not in {"false", "0", "no"}
         # Attachment ownership and restore-blockability require corroborating
         # evidence fields when present; absent fields remain conservatively active.

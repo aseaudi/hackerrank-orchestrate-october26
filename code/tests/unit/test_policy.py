@@ -15,6 +15,7 @@ RULES = [
     DeletionRule(rule_id="rule_09", data_category="USER_EXPORT", condition="Always", required_action="DELETE"),
     DeletionRule(rule_id="rule_10", data_category="MARKETING_PROFILE", condition="Always", required_action="DELETE"),
     DeletionRule(rule_id="rule_12", data_category="SECURITY_AUDIT_LOG", condition="retention", required_action="RETAIN"),
+    DeletionRule(rule_id="rule_13", data_category="LEGAL_HOLD_RECORD", condition="legal hold active", required_action="RETAIN"),
     DeletionRule(rule_id="rule_14", data_category="BACKUP_ARCHIVE", condition="blockable", required_action="RETAIN"),
     DeletionRule(rule_id="rule_15", data_category="ACCOUNT_TOMBSTONE", condition="deleted account", required_action="REDACT"),
 ]
@@ -167,8 +168,40 @@ def test_missing_retention_horizon_conservatively_retains():
 
 
 def test_failed_redact_condition_falls_back_to_delete(engine):
+    # An explicit no-shared-context field fails the REDACT condition, so the
+    # fallback deletes the message.
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"],
+                         fields={"shared_context": "false"})
+    assert ev.required_action == "DELETE"
+    assert ev.violation is not None and ev.violation.remediation_op == "DELETE_RECORD"
+
+
+def test_missing_shared_context_conservatively_redacts(engine):
+    # No shared_context evidence cannot prove the conversation is free of
+    # shared context, so the REDACT condition conservatively holds: the record
+    # is redacted, never deleted by the fallback.
     ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
                          ResourceState.PRESENT, ["requester_email"], fields={})
+    assert ev.required_action == "REDACT"
+    assert ev.violation is not None and ev.violation.remediation_op == "REDACT_RECORD"
+    assert ev.violation.finding_op == "REPORT_EXPOSED_PII"
+
+
+def test_missing_hold_evidence_conservatively_retains(engine):
+    # A legal hold is a preservation obligation: without hold evidence the
+    # condition holds and the record is retained, not deleted.
+    ev = engine.evaluate("legal_hold_1", "legal_service", "LEGAL_HOLD_RECORD",
+                         ResourceState.PRESENT, [], fields={"rows": "1"})
+    assert ev.required_action == "RETAIN"
+    assert ev.satisfied and ev.verify_op == "VERIFY_RECORD_PRESENT"
+
+
+def test_released_hold_falls_back_to_delete(engine):
+    # Only explicit evidence that the hold is over releases the condition.
+    ev = engine.evaluate("legal_hold_1", "legal_service", "LEGAL_HOLD_RECORD",
+                         ResourceState.PRESENT, [],
+                         fields={"hold_status": "released"})
     assert ev.required_action == "DELETE"
     assert ev.violation is not None and ev.violation.remediation_op == "DELETE_RECORD"
 
@@ -184,7 +217,8 @@ def test_policy_intent_redact_overrides_condition_fallback(engine):
     # SUPPORT_MESSAGE falls back to DELETE when its REDACT condition fails, but a
     # worker REDACT_RECORD op is the authoritative treatment class.
     ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
-                         ResourceState.PRESENT, ["requester_email"], fields={},
+                         ResourceState.PRESENT, ["requester_email"],
+                         fields={"shared_context": "false"},
                          policy_intent="REDACT")
     assert ev.required_action == "REDACT"
     assert ev.violation is not None and ev.violation.remediation_op == "REDACT_RECORD"
@@ -205,7 +239,8 @@ def test_policy_intent_anonymize_overrides_category(engine):
 
 
 def test_policy_intent_none_preserves_existing_behavior(engine):
-    # default (no worker op) keeps category action + condition fallback
+    # default (no worker op) keeps the category action: with no shared-context
+    # evidence the REDACT condition conservatively holds (no DELETE fallback)
     ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
                          ResourceState.PRESENT, ["requester_email"], fields={})
-    assert ev.required_action == "DELETE"  # fallback, unchanged by the new parameter
+    assert ev.required_action == "REDACT"
