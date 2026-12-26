@@ -12,9 +12,10 @@ from src.batch import BatchRunner
 from src.config import AppConfig
 from src.graph.workflow import WorkflowDeps, build_graph, run_case
 from src.ingestion.index import EvidenceIndex
-from src.models import DeletionRequest, DeletionStatus, Phase
+from src.models import (DeletionRequest, DeletionStatus, Phase, ResourceState,
+                        Step)
 from src.output.validator import validate_steps
-from src.planning.planner import Plan
+from src.planning.planner import Plan, PlannedResource
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from conftest import MockLLM  # noqa: E402
@@ -211,6 +212,125 @@ def test_graph_complete_without_verification_reinvestigates(deps, index, mock_ll
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
     assert "COMPLETE case has no steps" in (result.error or "")
+    assert diags.get("manual_review") is True
+
+
+def _earliest_eligible_evidence(index, req) -> str:
+    eligible = sorted((ef for ef in index.evidence_files.values()
+                       if ef.captured_at and ef.captured_at <= req.audit_at),
+                      key=lambda ef: ef.captured_at)
+    return eligible[0].file_id
+
+
+def test_graph_repair_drops_uncited_complete_verification(deps, index, mock_llm):
+    """A COMPLETE verification the validator rejects cannot be submitted: repair
+    must drop that resource's step and keep COMPLETE on the remaining cited
+    proof instead of failing a likely-correct case to an empty row."""
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    valid_ev = _earliest_eligible_evidence(index, req)
+
+    def stub(*a, **kw):
+        return Plan(status="COMPLETE", steps=[
+            Step(step_no=1, phase=Phase.VERIFICATION, system_id="identity_service",
+                 resource_id="account_005", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=2, phase=Phase.VERIFICATION, system_id="identity_service",
+                 resource_id="account_006", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=valid_ev),
+        ], resources=[])
+
+    deps.planner.plan = stub
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.COMPLETE
+    assert [(s.resource_id, s.step_no, s.evidence_id) for s in result.steps] == \
+        [("account_006", 1, valid_ev)]
+    assert result.error is None
+    assert diags.get("manual_review") is True
+
+
+def test_graph_repair_restates_findingless_incomplete_as_complete(deps, index, mock_llm):
+    """No grounded violation means no contract-valid INCOMPLETE shape. Repair
+    re-states the case as COMPLETE over the verifications the validator will
+    accept and leaves resources without provable state out."""
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    valid_ev = _earliest_eligible_evidence(index, req)
+
+    def stub(*a, **kw):
+        return Plan(status="INCOMPLETE", steps=[
+            Step(step_no=1, phase=Phase.VERIFICATION, system_id="identity_service",
+                 resource_id="account_005", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=2, phase=Phase.VERIFICATION, system_id="search_service",
+                 resource_id="search_doc_005", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+        ], resources=[
+            PlannedResource(resource_id="account_005", system_id="identity_service",
+                            category="ACCOUNT_TOMBSTONE", state=ResourceState.ABSENT,
+                            violated=False, verify_op="VERIFY_RECORD_ABSENT",
+                            evidence_id=valid_ev),
+            PlannedResource(resource_id="search_doc_005", system_id="search_service",
+                            category="SEARCH_INDEX", state=ResourceState.ABSENT,
+                            violated=False, verify_op="VERIFY_RECORD_ABSENT",
+                            evidence_id=valid_ev),
+            PlannedResource(resource_id="export_file_005", system_id="export_service",
+                            category="USER_EXPORT", state=ResourceState.UNKNOWN,
+                            violated=False, evidence_id=""),
+        ])
+
+    deps.planner.plan = stub
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.COMPLETE
+    assert {s.resource_id for s in result.steps} == {"account_005", "search_doc_005"}
+    assert all(s.phase == Phase.VERIFICATION and s.evidence_id == valid_ev
+               for s in result.steps)
+    assert result.error is None
+    assert diags.get("manual_review") is True
+
+
+def test_graph_repair_switches_to_complete_when_dropping_empties_findings(deps, index, mock_llm):
+    """Dropping an uncited finding can remove the only finding. Repair must
+    re-check in the same pass and re-state the case as COMPLETE over the
+    remaining cited verifications instead of failing the row again."""
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    valid_ev = _earliest_eligible_evidence(index, req)
+
+    def stub(*a, **kw):
+        return Plan(status="INCOMPLETE", steps=[
+            Step(step_no=1, phase=Phase.FINDING, system_id="identity_service",
+                 resource_id="account_005", operation="REPORT_REMAINING_RECORD",
+                 state="PRESENT", evidence_id=""),
+            Step(step_no=2, phase=Phase.REMEDIATION, system_id="identity_service",
+                 resource_id="account_005", operation="DELETE_RECORD",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=3, phase=Phase.VERIFICATION, system_id="identity_service",
+                 resource_id="account_005", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=4, phase=Phase.VERIFICATION, system_id="search_service",
+                 resource_id="search_doc_005", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+        ], resources=[
+            PlannedResource(resource_id="account_005", system_id="identity_service",
+                            category="ACCOUNT", state=ResourceState.PRESENT,
+                            violated=True, verify_op="VERIFY_RECORD_ABSENT",
+                            evidence_id=""),
+            PlannedResource(resource_id="search_doc_005", system_id="search_service",
+                            category="SEARCH_INDEX", state=ResourceState.ABSENT,
+                            violated=False, verify_op="VERIFY_RECORD_ABSENT",
+                            evidence_id=valid_ev),
+        ])
+
+    deps.planner.plan = stub
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.COMPLETE
+    assert [(s.resource_id, s.step_no) for s in result.steps] == [("search_doc_005", 1)]
+    assert result.steps[0].evidence_id == valid_ev
+    assert result.error is None
     assert diags.get("manual_review") is True
 
 

@@ -14,11 +14,12 @@ from ..config import AppConfig
 from ..identity.resolver import IdentityResolver
 from ..ingestion.index import EvidenceIndex
 from ..llm.client import LLMClient, LLMParseError, LLMProviderError
-from ..models import (CaseResult, DeletionRequest, DeletionStatus, Phase, Step)
-from ..output.validator import validate_steps
+from ..models import (CaseResult, DeletionRequest, DeletionStatus, Phase, Step,
+                      ResourceState, VERIFICATION_OPERATIONS)
+from ..output.validator import validate_steps, _evidence_ok
 from ..policies.engine import PolicyEngine
 from ..planning.citations import CitationResolver
-from ..planning.planner import StepPlanner
+from ..planning.planner import StepPlanner, VERIFY_OP_FOR_STATE
 from ..temporal.reconstructor import TemporalReconstructor
 
 log = logging.getLogger("ghost.graph")
@@ -271,6 +272,7 @@ def build_graph(deps: WorkflowDeps):
         validation_errors = [e for e in errors if e.startswith("validation:")]
         diagnostics = dict(state.get("diagnostics", {}))
         steps = list(state.get("steps", []))
+        plan = None
 
         # Re-run the deterministic planner first. This recomputes status from
         # policy violations and restores the required phase/step sequence.
@@ -296,6 +298,55 @@ def build_graph(deps: WorkflowDeps):
                 f"{rid}: uncited finding dropped; manual review required"
                 for rid in sorted(bad_finding_resources))
             diagnostics["manual_review"] = True
+
+        # A COMPLETE verification must be evidence-backed. Drop the steps of any
+        # resource whose citation the validator rejected; the remaining cited
+        # verifications still prove completion. If none remain, the case cannot
+        # honestly stay COMPLETE and the normal validation path fails it.
+        bad_verification_resources = set()
+        for error in validation_errors:
+            match = re.search(r"COMPLETE verification ([^ ]+)", error)
+            if match and ("lacks evidence" in error or "invalid/late evidence" in error):
+                bad_verification_resources.add(match.group(1))
+        if bad_verification_resources:
+            steps = [s for s in steps if s.resource_id not in bad_verification_resources]
+            diagnostics.setdefault("coverage_concerns", []).extend(
+                f"{rid}: uncited COMPLETE verification dropped; manual review required"
+                for rid in sorted(bad_verification_resources))
+            diagnostics["manual_review"] = True
+
+        # A finding-less INCOMPLETE has no contract-valid shape: with no grounded
+        # violation there is nothing to report, and dropping an uncited finding
+        # can leave the same hole. Re-check in this same pass and, when nothing
+        # blocks completion deterministically (no violation, no retention gap),
+        # re-state the case as COMPLETE over the verifications the validator will
+        # accept; resources without provable state stay out and are recorded for
+        # manual review. Otherwise leave the defect for the bounded fail path.
+        if state_status == "INCOMPLETE" and plan is not None and \
+                not any(s.phase == Phase.FINDING for s in steps) and \
+                not any(p.coverage_gap for p in plan.resources):
+            excluded = bad_finding_resources | bad_verification_resources
+            citable = []
+            for p in plan.resources:
+                if p.resource_id in excluded or p.violated or p.coverage_gap or \
+                        p.state == ResourceState.UNKNOWN:
+                    continue
+                if not p.evidence_id or not _evidence_ok(p.evidence_id, req, deps.index):
+                    continue
+                verify = p.verify_op or VERIFY_OP_FOR_STATE.get(p.state)
+                if verify:
+                    citable.append((verify, p))
+            if citable:
+                steps = StepPlanner._order([
+                    Step(step_no=0, phase=Phase.VERIFICATION, system_id=p.system_id,
+                         resource_id=p.resource_id, operation=op,
+                         state=VERIFICATION_OPERATIONS[op], evidence_id=p.evidence_id)
+                    for op, p in citable])
+                state_status = "COMPLETE"
+                diagnostics.setdefault("coverage_concerns", []).append(
+                    "no grounded finding; re-stated COMPLETE over cited verifications "
+                    f"for: {sorted(p.resource_id for _, p in citable)}")
+                diagnostics["manual_review"] = True
 
         for i, step in enumerate(steps, start=1):
             step.step_no = i
