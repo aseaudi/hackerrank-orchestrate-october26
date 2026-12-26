@@ -324,6 +324,7 @@ def build_graph(deps: WorkflowDeps):
         # manual review. Otherwise leave the defect for the bounded fail path.
         if state_status == "INCOMPLETE" and plan is not None and \
                 not any(s.phase == Phase.FINDING for s in steps) and \
+                not any(p.violated for p in plan.resources) and \
                 not any(p.coverage_gap for p in plan.resources):
             excluded = bad_finding_resources | bad_verification_resources
             citable = []
@@ -410,6 +411,7 @@ def build_graph(deps: WorkflowDeps):
         # A finding-less INCOMPLETE has no contract-valid shape; re-state it as
         # COMPLETE over the cited verifications when the evidence allows.
         if status == "INCOMPLETE" and not any(s.phase == Phase.FINDING for s in steps) and \
+                not any(p.violated for p in plan.resources) and \
                 not any(p.coverage_gap for p in plan.resources):
             citable = []
             for p in plan.resources:

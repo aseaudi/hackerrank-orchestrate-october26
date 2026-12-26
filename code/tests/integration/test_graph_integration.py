@@ -309,10 +309,12 @@ def test_graph_repair_restates_findingless_incomplete_as_complete(deps, index, m
     assert diags.get("manual_review") is True
 
 
-def test_graph_repair_switches_to_complete_when_dropping_empties_findings(deps, index, mock_llm):
-    """Dropping an uncited finding can remove the only finding. Repair must
-    re-check in the same pass and re-state the case as COMPLETE over the
-    remaining cited verifications instead of failing the row again."""
+def test_graph_repair_blocks_restate_complete_over_uncited_violation(deps, index, mock_llm):
+    """Dropping an uncited finding can remove the only finding, but the planner
+    still detected a violation. Restating as COMPLETE would hide a violation the
+    agent itself found - the error class the problem statement penalises most -
+    so the restatement must not fire while any resource is violated. The case
+    fails for manual review instead of emitting a false COMPLETE."""
     req = [r for r in index.load_requests("sample_deletion_requests.csv")
            if r.case_id == "case_05"][0]
     valid_ev = _earliest_eligible_evidence(index, req)
@@ -345,11 +347,13 @@ def test_graph_repair_switches_to_complete_when_dropping_empties_findings(deps, 
     deps.planner.plan = stub
     graph = build_graph(deps)
     result, diags = run_case(graph, deps, req)
-    assert result.deletion_status == DeletionStatus.COMPLETE
-    assert [(s.resource_id, s.step_no) for s in result.steps] == [("search_doc_005", 1)]
-    assert result.steps[0].evidence_id == valid_ev
+    # the violated account_005 blocks the restatement: no false COMPLETE, and
+    # the dropped violation is surfaced for manual review rather than hidden
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.steps == []
     assert result.error is None
     assert diags.get("manual_review") is True
+    assert any("account_005" in c for c in diags.get("coverage_concerns", []))
 
 
 def test_graph_fail_case_falls_back_to_deterministic_row(deps, index, mock_llm):
