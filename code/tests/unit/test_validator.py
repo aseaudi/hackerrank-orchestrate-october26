@@ -44,6 +44,42 @@ def test_remediation_requires_same_resource_verification():
     assert any("lacks VERIFICATION" in p for p in problems)
 
 
+def _index_with_valid_evidence():
+    return SimpleNamespace(
+        evidence_files={"evidence_1": SimpleNamespace(captured_at=AUDIT)},
+        activities=[], identity_changes=[])
+
+
+def test_complete_rejects_remediation_step_even_with_valid_citation():
+    index = _index_with_valid_evidence()
+    steps = [
+        _step(1, Phase.REMEDIATION, "DELETE_RECORD", evidence="evidence_1"),
+        _step(2, Phase.VERIFICATION, "VERIFY_RECORD_ABSENT", evidence="evidence_1"),
+    ]
+    problems = validate_steps("COMPLETE", steps, _request(), index)
+    assert any("non-VERIFICATION" in p for p in problems)
+    # the citation itself is valid; the phase shape is the only defect, and it
+    # must not match the reinvestigate trigger phrases in route_after_validate
+    assert not any("evidence" in p for p in problems)
+    assert not any("has no VERIFICATION" in p or "has no steps" in p for p in problems)
+
+
+def test_complete_rejects_finding_step():
+    index = _index_with_valid_evidence()
+    steps = [
+        _step(1, Phase.FINDING, "REPORT_REMAINING_RECORD", evidence="evidence_1"),
+        _step(2, Phase.VERIFICATION, "VERIFY_RECORD_ABSENT", evidence="evidence_1"),
+    ]
+    problems = validate_steps("COMPLETE", steps, _request(), index)
+    assert any("non-VERIFICATION" in p for p in problems)
+
+
+def test_complete_with_only_verifications_still_clean():
+    index = _index_with_valid_evidence()
+    steps = [_step(1, Phase.VERIFICATION, "VERIFY_RECORD_ABSENT", evidence="evidence_1")]
+    assert validate_steps("COMPLETE", steps, _request(), index) == []
+
+
 def test_activity_citation_must_exist_and_precede_audit():
     request = _request()
     index = _index()

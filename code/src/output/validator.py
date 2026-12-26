@@ -22,9 +22,17 @@ def validate_steps(status: str, steps: list, request, index: EvidenceIndex) -> l
     if not steps:
         problems.append(f"{status} case has no steps")
         return problems
-    if status == DeletionStatus.COMPLETE.value and \
-            not any(s.phase == Phase.VERIFICATION for s in steps):
-        problems.append("COMPLETE case has no VERIFICATION steps")
+    if status == DeletionStatus.COMPLETE.value:
+        if not any(s.phase == Phase.VERIFICATION for s in steps):
+            problems.append("COMPLETE case has no VERIFICATION steps")
+        # Contract: COMPLETE carries only evidence-backed verification steps.
+        # The message must not match the reinvestigate trigger phrases in
+        # route_after_validate; this is a deterministic defect for repair_case.
+        non_verify = [s for s in steps if s.phase != Phase.VERIFICATION]
+        if non_verify:
+            problems.append("COMPLETE case contains non-VERIFICATION steps: " +
+                            ", ".join(f"{s.phase.value} {s.resource_id}"
+                                      for s in non_verify))
     if status == DeletionStatus.INCOMPLETE.value:
         if not any(s.phase == Phase.FINDING for s in steps):
             problems.append("INCOMPLETE case has no FINDING steps")
@@ -128,6 +136,9 @@ def validate_output_file(path: Path, requests_path: Path) -> list:
             continue
         if status == "NOT_APPLICABLE" and steps:
             problems.append(f"{cid}: NOT_APPLICABLE with non-empty steps")
+        if status == "COMPLETE" and any(isinstance(s, dict) and
+                                        s.get("phase") != "VERIFICATION" for s in steps):
+            problems.append(f"{cid}: COMPLETE case contains non-VERIFICATION steps")
         for i, s in enumerate(steps, start=1):
             if not isinstance(s, dict):
                 problems.append(f"{cid}: step {i} not an object")

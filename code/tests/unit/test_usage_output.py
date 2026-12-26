@@ -118,6 +118,24 @@ def test_validate_steps_evidence_rules():
     assert validate_steps("NOT_APPLICABLE", _steps(), req, idx)
 
 
+def test_validate_output_file_rejects_complete_with_non_verification_steps(tmp_path):
+    import csv as _csv
+    import json as _json
+    ds = tmp_path / "dataset"
+    ds.mkdir()
+    req_csv = ds / "deletion_requests.csv"
+    req_csv.write_text("case_id,email\ncase_a,a@a.com\n")
+    steps = [{"step_no": 1, "phase": "REMEDIATION", "system_id": "s", "resource_id": "r",
+              "operation": "DELETE_RECORD", "state": "ABSENT", "evidence_id": ""}]
+    out = tmp_path / "out.csv"
+    with open(out, "w", newline="", encoding="utf-8") as fh:
+        wr = _csv.writer(fh)
+        wr.writerow(["case_id", "deletion_status", "steps_json"])
+        wr.writerow(["case_a", "COMPLETE", _json.dumps(steps)])
+    problems = validate_output_file(out, req_csv)
+    assert any("non-VERIFICATION" in p for p in problems)
+
+
 def test_validate_output_file_detects_problems(tmp_path):
     ds = tmp_path / "dataset"
     ds.mkdir()
