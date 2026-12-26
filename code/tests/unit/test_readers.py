@@ -99,6 +99,25 @@ def test_json_reader_snapshot_bundle_uses_manifest_time(tmp_path):
     assert len(markers) == 1
 
 
+def test_json_reader_keeps_result_state_field(tmp_path):
+    # lookup-style records carry the record's terminal state in `result`; the
+    # field must survive so state derivation can read it.
+    data = {"records": [
+        {"resource_id": "backup_1668", "record_type": "BACKUP_ARCHIVE",
+         "result": "ACTIVE", "subject_reference": "y@x.com"},
+        {"resource_id": "account_022", "record_type": "USER_PROFILE",
+         "result": "NOT_FOUND", "subject_reference": "z@w.com"},
+    ]}
+    p = tmp_path / "manifest.json"
+    p.write_text(json.dumps(data))
+    obs = read_json_file(_ev(path=str(p)), tmp_path)
+    by_rid = {o.resource_id: o for o in obs if o.resource_id}
+    assert by_rid["backup_1668"].kind == ObservationKind.RECORD_PRESENT
+    assert by_rid["backup_1668"].fields.get("result") == "ACTIVE"
+    # lookup outcomes still resolve through observation kind
+    assert by_rid["account_022"].kind == ObservationKind.RECORD_ABSENT
+
+
 def test_log_reader_kv_and_state(tmp_path):
     lines = [
         '2026-09-11T06:55:19Z level=DEBUG service=account_service trace_id=rb-1 resource_id=account_6070 lookup_key=ana.k6978@zoho.com event=profile_lookup_started',

@@ -150,6 +150,29 @@ def _non_null_identifiers(fields: dict, category: str) -> list[str]:
     return out
 
 
+def _terminal_state(st: str, fields: dict,
+                    category: str) -> Optional[tuple[ResourceState, list[str]]]:
+    """Map a terminal state-column value to a resource state.
+
+    FOUND/NOT_FOUND and other lookup outcomes are not terminal states (they are
+    resolved by observation kind and the per-category field heuristics) and
+    return None.
+    """
+    if st == "IDENTIFIABLE":
+        return ResourceState.PRESENT, _non_null_identifiers(fields, category) or ["identifier"]
+    if st == "ANONYMIZED":
+        return ResourceState.ANONYMIZED, []
+    if st == "REDACTED":
+        return ResourceState.REDACTED, []
+    if st == "BLOCKED":
+        return ResourceState.BLOCKED, []
+    if st == "DISABLED":
+        return ResourceState.DISABLED, []
+    if st == "ACTIVE":
+        return ResourceState.ACTIVE, []
+    return None
+
+
 @dataclass
 class ResourceTimeline:
     resource_id: str
@@ -614,20 +637,20 @@ class TemporalReconstructor:
             st = str(f["state"]).upper()
             if st in ("NOT_FOUND", "ABSENT", "DELETED"):
                 return ResourceState.ABSENT, []
-            if st == "IDENTIFIABLE":
-                return ResourceState.PRESENT, _non_null_identifiers(f, category) or ["identifier"]
             if st == "FOUND":
                 return ResourceState.PRESENT, _non_null_identifiers(f, category)
-            if st == "ANONYMIZED":
-                return ResourceState.ANONYMIZED, []
-            if st == "REDACTED":
-                return ResourceState.REDACTED, []
-            if st == "BLOCKED":
-                return ResourceState.BLOCKED, []
-            if st == "DISABLED":
-                return ResourceState.DISABLED, []
-            if st == "ACTIVE":
-                return ResourceState.ACTIVE, []
+            mapped = _terminal_state(st, f, category)
+            if mapped is not None:
+                return mapped
+        elif f.get("result"):
+            # Lookup-style sources (export manifests, connector configurations,
+            # record_lookup diagnostics) carry the same terminal-state vocabulary
+            # in a `result` column. Treating it as the record state prevents an
+            # established restore/flow state from collapsing to PRESENT and
+            # becoming a phantom coverage gap instead of a grounded finding.
+            mapped = _terminal_state(str(f["result"]).upper(), f, category)
+            if mapped is not None:
+                return mapped
         if category == "DATA_FLOW":
             en = _as_bool(f.get("enabled"))
             if en is True:

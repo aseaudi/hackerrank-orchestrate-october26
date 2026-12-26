@@ -245,8 +245,13 @@ def _json_records_to_obs(ev: EvidenceFile, records: Iterable[dict], *, captured_
             kind = ObservationKind.RECORD_PRESENT
         else:
             kind = ObservationKind.MENTION
+        # `result` is kept in the fields: lookup-style records (export manifests,
+        # connector configurations, snapshot bundles) carry the record's terminal
+        # state there (ACTIVE/BLOCKED/DISABLED/IDENTIFIABLE/ANONYMIZED/REDACTED),
+        # which _derive_state must be able to read. FOUND/NOT_FOUND remain lookup
+        # outcomes resolved by observation kind.
         fields = {k: v for k, v in rec.items()
-                  if k not in ("resource_id", "system", "record_type", "result", "status_code")}
+                  if k not in ("resource_id", "system", "record_type", "status_code")}
         if isinstance(fields.get("profile"), dict):
             fields.update({f"p_{k}": v for k, v in fields["profile"].items()})
             fields.pop("profile", None)

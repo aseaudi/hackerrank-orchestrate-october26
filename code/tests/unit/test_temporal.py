@@ -156,6 +156,57 @@ def test_support_message_states():
     assert redacted._build_timeline("support_1", AUDIT).state == ResourceState.REDACTED
 
 
+def test_result_column_backup_states():
+    # lookup-style sources (manifests, connector configs, record_lookup logs)
+    # carry the restore state in `result`; it must not collapse to PRESENT
+    r = _recon([_obs(ObservationKind.RECORD_PRESENT, "backup_1", "backup_service",
+                     result="ACTIVE", subject_reference="a@b.com")])
+    assert r._build_timeline("backup_1", AUDIT).state == ResourceState.ACTIVE
+    r2 = _recon([_obs(ObservationKind.RECORD_PRESENT, "backup_1", "backup_service",
+                      result="BLOCKED")])
+    assert r2._build_timeline("backup_1", AUDIT).state == ResourceState.BLOCKED
+
+
+def test_result_column_data_flow_states():
+    active = _recon([_obs(ObservationKind.RECORD_PRESENT, "data_flow_1",
+                          "integration_service", result="ACTIVE")])
+    assert active._build_timeline("data_flow_1", AUDIT).state == ResourceState.ACTIVE
+    disabled = _recon([_obs(ObservationKind.RECORD_PRESENT, "data_flow_1",
+                            "integration_service", result="DISABLED")])
+    assert disabled._build_timeline("data_flow_1", AUDIT).state == ResourceState.DISABLED
+
+
+def test_result_column_identifiable_is_not_anonymized():
+    # an IDENTIFIABLE record must not fall into the "no identifier fields ->
+    # anonymized/redacted" heuristic, which would silently satisfy the policy
+    tl = _recon([_obs(ObservationKind.RECORD_PRESENT, "analytics_1",
+                      "analytics_platform", result="IDENTIFIABLE",
+                      subject_reference="a@b.com")])._build_timeline("analytics_1", AUDIT)
+    assert tl.state == ResourceState.PRESENT
+    assert tl.exposed_fields
+    support = _recon([_obs(ObservationKind.RECORD_PRESENT, "support_1",
+                           "support_platform", result="REDACTED",
+                           requester_email="a@b.com")])._build_timeline("support_1", AUDIT)
+    assert support.state == ResourceState.REDACTED
+
+
+def test_result_column_lookup_outcomes_keep_heuristics():
+    # FOUND/NOT_FOUND/hit are lookup outcomes, not terminal states: the
+    # existing kind and per-category heuristics still govern them
+    export = _recon([_obs(ObservationKind.RECORD_PRESENT, "export_1", "export_service",
+                          result="FOUND", available="false")])
+    assert export._build_timeline("export_1", AUDIT).state == ResourceState.ABSENT
+    hit = _recon([_obs(ObservationKind.RECORD_PRESENT, "search_1", "search_service",
+                       result="hit")])
+    assert hit._build_timeline("search_1", AUDIT).state == ResourceState.PRESENT
+
+
+def test_state_column_takes_precedence_over_result():
+    tl = _recon([_obs(ObservationKind.RECORD_PRESENT, "backup_1", "backup_service",
+                      state="BLOCKED", result="ACTIVE")])._build_timeline("backup_1", AUDIT)
+    assert tl.state == ResourceState.BLOCKED
+
+
 def test_audit_record_is_present_retained():
     r = _recon([_obs(ObservationKind.RECORD_PRESENT, "audit_record_1", "security_service",
                      rows=1, subject_reference="user_01", retention_until="2034-01-01")])
