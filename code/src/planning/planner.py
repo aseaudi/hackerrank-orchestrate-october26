@@ -202,8 +202,12 @@ class StepPlanner:
                 else:
                     evidence_id, _how = self.citations.resolve(rid, tl.system_id, req.audit_at)
             if not evidence_id:
+                # Determine the finding operation to filter activity types appropriately.
+                # Record-state findings (REPORT_REMAINING_RECORD, REPORT_EXPOSED_PII)
+                # require file evidence, not activity claims.
+                finding_op = violation.finding_op if (violated and violation) else None
                 evidence_id = self.citations.resolve_activity_fallback(
-                    rid, req.audit_at) or ""
+                    rid, req.audit_at, finding_op=finding_op) or ""
             planned[rid] = PlannedResource(
                 resource_id=rid, system_id=tl.system_id, category=tl.category,
                 state=state, violated=violated, violation=violation, verify_op=verify_op,
@@ -254,7 +258,8 @@ class StepPlanner:
                     concerns.append(
                         f"COMPLETE asserted with unresolved states: {unknowns}")
                 citable = [p for p in planned.values()
-                           if p.state != ResourceState.UNKNOWN and p.evidence_id]
+                           if p.state != ResourceState.UNKNOWN and p.evidence_id
+                           and not p.evidence_id.startswith("activity_")]
                 if not citable:
                     # COMPLETE must be provable by at least one evidence-backed
                     # verification. With no citable resource state there is

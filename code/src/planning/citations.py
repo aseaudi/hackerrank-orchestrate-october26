@@ -120,14 +120,36 @@ class CitationResolver:
     def resolve_activity(self, activity_id: str) -> Optional[str]:
         return activity_id if activity_id.startswith("activity_") else None
 
+    # Activity types that are semantically appropriate for each finding operation.
+    # Record-state findings (REPORT_REMAINING_RECORD, REPORT_EXPOSED_PII) require
+    # file evidence, not activity claims.
+    ACTIVITY_EVIDENCE_FOR_FINDING = {
+        "REPORT_ACTIVE_DATA_FLOW": {"SYNC_RECORD", "CREATE_EXPORT", "INDEX_RECORD",
+                                    "IMPORT_RECORD", "REPLICATION"},
+        "REPORT_RESTORE_RISK": {"BACKUP_CREATE", "RESTORE_RECORD", "REPLICATION"},
+    }
+
     def resolve_activity_fallback(self, resource_id: str,
-                                  audit_at: datetime) -> Optional[str]:
+                                  audit_at: datetime,
+                                  finding_op: Optional[str] = None) -> Optional[str]:
         """Latest eligible activity touching the resource (contract permits citing
         activity_id). Used when no evidence file observes the resource.
 
         DELETE_RECORD SUCCESS is deliberately excluded: it is a workflow claim,
         not evidence that the resulting record is absent.
+
+        When finding_op is provided, only activity types semantically relevant to
+        that finding are considered. Record-state findings (REPORT_REMAINING_RECORD,
+        REPORT_EXPOSED_PII) do not allow activity fallback at all.
         """
+        allowed_types = None
+        if finding_op is not None:
+            allowed_types = self.ACTIVITY_EVIDENCE_FOR_FINDING.get(finding_op)
+            if allowed_types is None and finding_op in (
+                    "REPORT_REMAINING_RECORD", "REPORT_EXPOSED_PII"):
+                # Record-state findings require file evidence, not activity claims
+                return None
+
         best: Optional[tuple[datetime, str]] = None
         for act in getattr(self.index, "activities_for_resource", lambda *a, **k: [])(
                 resource_id, before=audit_at):
@@ -136,6 +158,8 @@ class CitationResolver:
                 continue
             if (getattr(act, "event_type", "") == "DELETE_RECORD" and
                     getattr(act, "reported_result", "") == "SUCCESS"):
+                continue
+            if allowed_types is not None and getattr(act, "event_type", "") not in allowed_types:
                 continue
             if best is None or ts > best[0]:
                 best = (ts, act.activity_id)

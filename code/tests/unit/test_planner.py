@@ -292,7 +292,7 @@ class NoCitations:
     def resolve(self, rid, system, audit, allow_mentions=False):
         return (None, "none")
 
-    def resolve_activity_fallback(self, rid, audit):
+    def resolve_activity_fallback(self, rid, audit, finding_op=None):
         return None
 
 
@@ -303,7 +303,7 @@ class PartialCitations:
     def resolve(self, rid, system, audit, allow_mentions=False):
         return (f"evidence_{rid}", "observed") if rid in self.cited else (None, "none")
 
-    def resolve_activity_fallback(self, rid, audit):
+    def resolve_activity_fallback(self, rid, audit, finding_op=None):
         return None
 
 
