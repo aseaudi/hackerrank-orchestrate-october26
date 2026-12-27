@@ -100,11 +100,17 @@ class BatchRunner:
         if force and case_ids:
             done = {k: v for k, v in done.items() if k not in case_ids}
         todo = [r for r in selected if r.case_id not in done]
-        results: dict[str, CaseResult] = dict(done)
+        # Only case ids present in the request file being processed may appear in
+        # the returned set. Stale rows in the results JSONL (from a different
+        # request file, a subset, or an earlier dataset) must not leak in, so the
+        # output holds exactly one row per requested case (code review #17).
+        valid_ids = {r.case_id for r in requests}
+        results: dict[str, CaseResult] = {cid: res for cid, res in done.items()
+                                          if cid in valid_ids}
         total = len(selected)
         completed = total - len(todo)
         log.info("batch: %d selected, %d resumed, %d to run, workers=%d",
-                 total, len(done), len(todo), workers)
+                 total, completed, len(todo), workers)
         if todo:
             with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
                 futures = {pool.submit(self.run_case, r): r for r in todo}

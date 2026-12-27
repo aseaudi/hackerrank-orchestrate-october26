@@ -12,8 +12,8 @@ from src.batch import BatchRunner
 from src.config import AppConfig
 from src.graph.workflow import WorkflowDeps, build_graph, run_case
 from src.ingestion.index import EvidenceIndex
-from src.models import (DeletionRequest, DeletionStatus, Phase, ResourceState,
-                        Step)
+from src.models import (CaseResult, DeletionRequest, DeletionStatus, Phase,
+                        ResourceState, Step)
 from src.output.validator import validate_steps
 from src.planning.planner import Plan, PlannedResource
 
@@ -603,6 +603,31 @@ def test_batch_runner_force_rerun_keeps_full_set(deps, index, mock_llm, tmp_path
     assert len(results_file.read_text().splitlines()) == lines_after_first + 1
     runner.close()
     runner2.close()
+
+
+def test_batch_runner_resume_excludes_stale_case_ids(deps, index, mock_llm, tmp_path):
+    """Stale rows in the results JSONL whose case_id is not in the request file
+    being processed must not leak into the returned set (code review #17). The
+    output must hold exactly one row per requested case."""
+    results_file = tmp_path / "results.jsonl"
+    # Seed the JSONL with a stale row from a different dataset plus a valid row.
+    stale = CaseResult(case_id="case_999", deletion_status=DeletionStatus.COMPLETE,
+                       steps=[], error=None)
+    valid = CaseResult(case_id="case_05", deletion_status=DeletionStatus.INCOMPLETE,
+                       steps=[], error=None)
+    results_file.write_text(
+        stale.model_dump_json() + "\n" + valid.model_dump_json() + "\n",
+        encoding="utf-8")
+    reqs = [r for r in index.load_requests("sample_deletion_requests.csv")
+            if r.case_id == "case_05"]
+    runner = BatchRunner(deps, mock_llm.ledger,
+                         diagnostics_path=tmp_path / "d.jsonl",
+                         results_path=results_file)
+    results = runner.run(reqs, workers=1, resume=True)
+    # case_05 is resumed from the JSONL; the stale case_999 is excluded because
+    # it is not in the request file being processed.
+    assert {r.case_id for r in results} == {"case_05"}
+    runner.close()
 
 
 def test_batch_runner_case_isolation(deps, index, mock_llm, tmp_path):
