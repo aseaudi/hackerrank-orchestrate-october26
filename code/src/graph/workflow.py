@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -23,6 +24,25 @@ from ..planning.planner import StepPlanner, VERIFY_OP_FOR_STATE
 from ..temporal.reconstructor import ReconstructedCase, TemporalReconstructor
 
 log = logging.getLogger("ghost.graph")
+
+_MIN_TS = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _mention_citations(mentions: list, resource_id: str) -> list:
+    """Evidence ids of mentions that reference resource_id, latest capture first.
+
+    A mention only grounds a finding when it actually references the resource
+    (structured resource_id or a resource token in its text); artifact-linked
+    mentions attached to a timeline as context may not. Used by the repair
+    recitation path so mention-only grounding — including request-local vision
+    extractions — can recover a finding citation (code review #12, review-3 #1).
+    """
+    out: list = []
+    for ob in sorted(mentions, key=lambda o: o.captured_at or _MIN_TS, reverse=True):
+        blob = ob.excerpt + " " + " ".join(str(v) for v in ob.fields.values())
+        if ob.resource_id == resource_id or resource_id in blob:
+            out.append(ob.evidence_id)
+    return out
 
 
 class CaseGraphState(TypedDict, total=False):
@@ -364,22 +384,35 @@ def build_graph(deps: WorkflowDeps):
         def _recite_finding(step) -> str:
             """Re-resolve a valid citation for an uncited/rejected FINDING.
 
-            Tries, in order: the standard resolver; the timeline grounding the
-            violation was derived from (the state observation, or the risk
-            activity recorded as state_evidence_id); and mention-only files.
-            A grounded violation must keep a reportable finding instead of
-            letting the INCOMPLETE row degrade to the fail-case placeholder
-            (code review #12). Returns "" when nothing eligible exists.
+            Tries, in order, the grounding the violation was actually derived
+            from before any generic resolver fallback (code review #12 and
+            review-3 #1):
+              1. the timeline's own state evidence — the risk activity recorded
+                 as state_evidence_id, or the state observation the policy was
+                 evaluated on;
+              2. eligible mentions of the resource, latest capture first:
+                 mention-only grounding, which is also where request-local
+                 vision extractions live when the cluster was rebuilt over the
+                 scoped view;
+              3. the shared resolver (structured observations, then
+                 mention-eligible files).
+            The resolver runs last on purpose: for a timeline whose state came
+            from a risk activity it can return a generic store snapshot
+            covering the system, which is weaker than the activity that
+            established the violation. A grounded violation must keep a
+            reportable finding instead of letting the INCOMPLETE row degrade to
+            the fail-case placeholder. Returns "" when nothing eligible exists.
             """
-            candidates = []
-            ev, _how = deps.citations.resolve(step.resource_id, step.system_id,
-                                              req.audit_at)
-            candidates.append(ev)
+            candidates: list = []
             tl = rec.timelines.get(step.resource_id) if rec is not None else None
             if tl is not None:
                 candidates.append(tl.state_evidence_id or "")
                 if tl.latest_observation is not None:
                     candidates.append(tl.latest_observation.evidence_id)
+                candidates.extend(_mention_citations(tl.mentions, step.resource_id))
+            ev, _how = deps.citations.resolve(step.resource_id, step.system_id,
+                                              req.audit_at)
+            candidates.append(ev)
             ev, _how = deps.citations.resolve(step.resource_id, step.system_id,
                                               req.audit_at, allow_mentions=True)
             candidates.append(ev)

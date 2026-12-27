@@ -18,6 +18,7 @@ from src.models import (CaseResult, DeletionRequest, DeletionStatus, Extractor,
                         Phase, ResourceState, Step)
 from src.output.validator import validate_steps
 from src.planning.planner import Plan, PlannedResource
+from src.temporal.reconstructor import ReconstructedCase, ResourceTimeline
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from conftest import MockLLM  # noqa: E402
@@ -479,6 +480,133 @@ def test_graph_repair_keeps_last_finding_via_timeline_grounding(deps, index, moc
     assert findings[0].evidence_id
     assert any(s.phase == Phase.REMEDIATION and s.resource_id == "account_005"
                for s in result.steps)
+
+
+def test_graph_repair_recites_finding_from_risk_activity_state(deps, index, mock_llm):
+    """Code review #12 / review-3 #1: a flow finding whose state came from a
+    risk activity is re-cited from that activity (state_evidence_id), and
+    timeline grounding is preferred over the generic resolver: the resolver's
+    store_fallback snapshot must not win even though it covers the system."""
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    act = next(a for a in index.activities
+               if a.event_type == "CHECK_DATA_FLOW" and a.resource_id
+               and a.event_time <= req.audit_at)
+    store_ev = _earliest_eligible_evidence(index, req)
+
+    identity = deps.identity_resolver.resolve(req.email, audit_at=req.audit_at)
+    tl = ResourceTimeline(resource_id=act.resource_id, system_id="integration_service",
+                          category="DATA_FLOW", state=ResourceState.ACTIVE,
+                          state_evidence_id=act.activity_id)
+    tl.activities = [act]
+    synthetic = ReconstructedCase(identity=identity, audit_at=req.audit_at,
+                                  timelines={act.resource_id: tl})
+    deps.reconstructor.discover_cluster = lambda *a, **kw: synthetic
+
+    def stub(*a, **kw):
+        return Plan(status="INCOMPLETE", steps=[
+            Step(step_no=1, phase=Phase.FINDING, system_id="integration_service",
+                 resource_id=act.resource_id, operation="REPORT_ACTIVE_DATA_FLOW",
+                 state="ACTIVE", evidence_id=""),
+            Step(step_no=2, phase=Phase.REMEDIATION, system_id="integration_service",
+                 resource_id=act.resource_id, operation="DISABLE_DATA_FLOW",
+                 state="DISABLED", evidence_id=""),
+            Step(step_no=3, phase=Phase.VERIFICATION, system_id="integration_service",
+                 resource_id=act.resource_id, operation="VERIFY_DATA_FLOW_DISABLED",
+                 state="DISABLED", evidence_id=""),
+        ], resources=[
+            PlannedResource(resource_id=act.resource_id, system_id="integration_service",
+                            category="DATA_FLOW", state=ResourceState.ACTIVE,
+                            violated=True, verify_op="VERIFY_DATA_FLOW_DISABLED",
+                            evidence_id=""),
+        ])
+
+    deps.planner.plan = stub
+
+    def fake_resolve(resource_id, system_id, audit_at, allow_mentions=False):
+        # The generic resolver would cite a store snapshot covering the system;
+        # the timeline's risk activity must be preferred over it.
+        return (store_ev, "store_fallback")
+
+    deps.citations.resolve = fake_resolve
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.error is None
+    findings = [s for s in result.steps if s.phase == Phase.FINDING]
+    assert len(findings) == 1
+    # re-cited from the activity that established the violation, not the
+    # weaker store snapshot the resolver would have returned first
+    assert findings[0].evidence_id == act.activity_id
+
+
+def test_graph_repair_recites_vision_grounded_finding_from_mentions(deps, index, mock_llm,
+                                                                    monkeypatch):
+    """Code review #18 / review-3 #1: a finding whose only grounding is a
+    request-local vision mention is re-cited from the timeline's mentions when
+    it needs repair — the shared resolver never sees scoped observations, so
+    the mention path is the only way to recover the citation."""
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    mock_llm.config.vision_model = "vision-model"
+    vision_text = ("search index inspector console: entry search_9001 for "
+                   "leila.haddad@yahoo.com is still present in the live index. "
+                   "ZZVISIONMARKER")
+    monkeypatch.setattr("src.agents.investigator.vision_extract_text",
+                        lambda *a, **kw: vision_text)
+
+    calls = {"n": 0}
+
+    def structured_fn(node, schema, user_prompt):
+        if node != "investigate":
+            return None
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return schema(authorizes_deletion=True, status="INCOMPLETE",
+                          status_rationale="need vision", resource_judgements=[],
+                          coverage_concerns=[],
+                          evidence_requests=[EvidenceRequest(
+                              tool="extract_image_vision", argument="evidence_09")])
+        return schema(authorizes_deletion=True, status="INCOMPLETE",
+                      status_rationale="vision grounded", resource_judgements=[],
+                      coverage_concerns=[], evidence_requests=[])
+
+    mock_llm.structured_fn = structured_fn
+
+    def stub(*a, **kw):
+        return Plan(status="INCOMPLETE", steps=[
+            Step(step_no=1, phase=Phase.FINDING, system_id="search_service",
+                 resource_id="search_9001", operation="REPORT_REMAINING_RECORD",
+                 state="PRESENT", evidence_id=""),
+            Step(step_no=2, phase=Phase.REMEDIATION, system_id="search_service",
+                 resource_id="search_9001", operation="DELETE_RECORD",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=3, phase=Phase.VERIFICATION, system_id="search_service",
+                 resource_id="search_9001", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+        ], resources=[
+            PlannedResource(resource_id="search_9001", system_id="search_service",
+                            category="SEARCH_INDEX_ENTRY", state=ResourceState.PRESENT,
+                            violated=True, verify_op="VERIFY_RECORD_ABSENT",
+                            evidence_id=""),
+        ])
+
+    deps.planner.plan = stub
+
+    def fake_resolve(resource_id, system_id, audit_at, allow_mentions=False):
+        # search_9001 exists only in the request-local vision extraction: the
+        # shared resolver has no citation for it in any mode.
+        return (None, "")
+
+    deps.citations.resolve = fake_resolve
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.error is None
+    findings = [s for s in result.steps if s.phase == Phase.FINDING]
+    assert len(findings) == 1 and findings[0].resource_id == "search_9001"
+    # re-cited from the scoped vision mention on the timeline, not dropped
+    assert findings[0].evidence_id == "evidence_09"
 
 
 def test_graph_vision_extraction_is_request_local(deps, index, mock_llm, monkeypatch):
