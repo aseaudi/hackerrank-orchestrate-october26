@@ -74,6 +74,18 @@ INSERT INTO customer_data_read_replica VALUES ('account_003','account_service','
     assert len(by_res["account_003"]) == 1   # replica-only ghost
 
 
+def test_sql_reader_manifest_time_overrides_sql_header(tmp_path):
+    sql = """-- Captured at: 2026-01-01T00:00:00Z
+CREATE TABLE customer_profiles (resource_id TEXT PRIMARY KEY, email TEXT);
+INSERT INTO customer_profiles VALUES ('account_001','a@b.com');
+"""
+    p = tmp_path / "header.sql"
+    p.write_text(sql)
+    obs = read_sql_file(_ev(path=str(p), captured="2026-09-17T12:00:00Z"), tmp_path)
+    assert len(obs) == 1
+    assert obs[0].captured_at == parse_ts("2026-09-17T12:00:00Z")
+
+
 def test_json_reader_snapshot_bundle_uses_manifest_time(tmp_path):
     data = {
         "exported_at": "2026-09-17T12:00:00Z",

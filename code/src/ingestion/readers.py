@@ -174,9 +174,9 @@ def _map_table(table: str) -> tuple[str, str]:
 def read_sql_file(ev: EvidenceFile, root: Path) -> list[Observation]:
     path = root / ev.file_path
     text = path.read_text(encoding="utf-8", errors="replace")
-    header_capture = parse_ts((re.search(r"Captured at: (\S+)", text) or [None, None])[1]
-                              if re.search(r"Captured at: (\S+)", text) else None)
-    capture = header_capture or ev.captured_at
+    # The manifest capture time is authoritative for temporal eligibility; an
+    # internal SQL header timestamp is a file claim and must not override it.
+    capture = ev.captured_at
     obs: list[Observation] = []
     con = sqlite3.connect(":memory:")
     try:
@@ -304,7 +304,6 @@ def read_json_file(ev: EvidenceFile, root: Path) -> list[Observation]:
             captured_at=ev.captured_at, kind=ObservationKind.MENTION, extractor=Extractor.JSON,
             excerpt="[unparseable JSON]", confidence=0.3)]
     obs: list[Observation] = []
-    captured = parse_ts(str(data.get("captured_at") or data.get("exported_at") or "")) or ev.captured_at
 
     if isinstance(data, dict) and "snapshots" in data:
         for snap in data["snapshots"]:
