@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Optional
 
 from ..ingestion.index import ActivityRow, EvidenceIndex
+from ..ingestion.readers import as_bool as _as_bool  # shared tri-state parser (review-3 #4)
 from ..models import (Observation, ObservationKind, ResolvedIdentity, ResourceState,
                       SYSTEM_BY_FAMILY, SYSTEM_RECORD_TYPE)
 
@@ -121,19 +122,6 @@ def family_of(resource_id: str) -> str:
 def system_of_resource(resource_id: str) -> str:
     fam = family_of(resource_id)
     return SYSTEM_BY_FAMILY.get(fam, fam or "unknown")
-
-
-def _as_bool(v) -> Optional[bool]:
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return bool(v)
-    if isinstance(v, str):
-        if v.lower() in ("true", "1", "yes"):
-            return True
-        if v.lower() in ("false", "0", "no"):
-            return False
-    return None
 
 
 def _non_null_identifiers(fields: dict, category: str) -> list[str]:

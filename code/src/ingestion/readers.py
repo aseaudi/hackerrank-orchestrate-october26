@@ -45,6 +45,28 @@ def now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def as_bool(v) -> Optional[bool]:
+    """Parse a field value into a tri-state boolean (code review review-3 #4).
+
+    Returns True/False for genuine boolean evidence (bool, 0/1, "true"/"false",
+    "yes"/"no", ...) and None when the value is not interpretable as a boolean
+    (lists, dicts, arbitrary strings, None). Callers use None to keep their
+    conservative default instead of guessing, so an unrelated non-boolean value
+    can never silently flip a policy condition.
+    """
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return None
+
+
 # --------------------------------------------------------------------- text utils
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")

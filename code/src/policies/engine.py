@@ -6,11 +6,12 @@ Independently testable: pure function of (category, state, fields).
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
-from ..ingestion.readers import EMAIL_RE
+from ..ingestion.readers import EMAIL_RE, as_bool
 from ..models import DeletionRule, ResourceState
 
 # DATA_FLOW is a lifecycle control rather than a deletion-rule data category in
@@ -70,22 +71,44 @@ class PolicyEngine:
         return self.rules.get(category)
 
     @staticmethod
-    def _field_by_name(fields: dict, exact: tuple[str, ...], fragment: str):
-        """Field lookup tolerant of record-schema variation (code review #6).
+    def _key_tokens(key) -> list[str]:
+        """Lowercase tokens of a field name, split on separators and case
+        boundaries: ``shared_context`` -> [shared, context], ``customerEmail``
+        -> [customer, email], ``share_count`` -> [share, count]."""
+        tokens: list[str] = []
+        for part in re.split(r"[^A-Za-z0-9]+", str(key)):
+            tokens.extend(re.findall(r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+", part))
+        return [t.lower() for t in tokens if t]
 
-        Evidence schemas name the same concept differently (email, user_email,
-        customer_email, requester_email, owner_email, ...), so exact-key-only
-        lookups are brittle. Exact names win; otherwise the first key whose
-        name contains ``fragment`` (case-insensitive) is used. Returns None
-        when no key matches, leaving the caller to apply its conservative
-        default.
+    @staticmethod
+    def _field_by_name(fields: dict, exact: tuple[str, ...], fragment: str,
+                       head_only: bool = False):
+        """Field lookup tolerant of record-schema variation (code review #6,
+        tightened by review-3 #4).
+
+        Exact names win; otherwise a key matches when one of its *tokens*
+        (split on separators and case boundaries) starts with ``fragment`` —
+        token matching instead of raw substrings, so ``share_count`` /
+        ``share_token`` no longer match the shared-context fragment ``shared``
+        and an unrelated key can never be mistaken for the concept. With
+        ``head_only`` the fragment must match the key's LAST token (the head
+        noun of the name), so ``email_hash`` and ``email_verified`` are not
+        mistaken for an email-address field while ``customer_email`` /
+        ``owner_email`` still are. Returns None when no key matches, leaving
+        the caller to apply its conservative default.
         """
         for key in exact:
             if key in fields:
                 return fields[key]
         frag = fragment.lower()
         for key in fields:
-            if frag in str(key).lower():
+            tokens = PolicyEngine._key_tokens(key)
+            if not tokens:
+                continue
+            if head_only:
+                if tokens[-1].startswith(frag):
+                    return fields[key]
+            elif any(t.startswith(frag) for t in tokens):
                 return fields[key]
         return None
 
@@ -140,34 +163,48 @@ class PolicyEngine:
             # so it is no longer attributable either.
             return state not in (ResourceState.ABSENT, ResourceState.ANONYMIZED)
         if "shared" in condition:
-            shared = PolicyEngine._field_by_name(fields, ("shared_context", "shared"), "shar")
+            shared = PolicyEngine._field_by_name(fields, ("shared_context", "shared"), "shared")
             if shared is None:
                 # Missing shared-context evidence cannot prove the conversation
                 # is free of shared customer/agent/order context, so the
                 # condition conservatively holds and the record keeps its
                 # REDACT treatment rather than falling through to DELETE.
                 return True
-            return str(shared).lower() not in {"false", "0", "no"}
+            parsed = as_bool(shared)
+            if parsed is None:
+                # A non-boolean value (e.g. a count) is not shared-context
+                # evidence either way: keep the conservative REDACT.
+                return True
+            return parsed
         if "only subject" in condition or "belongs only to" in condition:
             # Attachment ownership (rule_06): the DELETE applies only when the
             # attachment belongs exclusively to the deletion subject. If the
             # record explicitly carries a shared flag, the condition fails and
             # the attachment must not be deleted. Absent evidence stays
             # conservatively active.
-            shared = PolicyEngine._field_by_name(fields, ("shared", "shared_context"), "shar")
-            if shared is not None:
-                return str(shared).lower() not in {"true", "1", "yes"}
-            return True
+            shared = PolicyEngine._field_by_name(fields, ("shared", "shared_context"), "shared")
+            if shared is None:
+                return True
+            parsed = as_bool(shared)
+            if parsed is None:
+                # An uninterpretable value is not evidence of exclusive
+                # ownership: keep the condition active rather than guessing.
+                return True
+            return not parsed
         if "contains a user email" in condition or "contains user email" in condition:
             # Email-delivery log condition (rule_11): the REDACT applies when the
             # log carries a user email address. Scan every value first (the
             # address may sit in a message body or a differently named field),
-            # then fall back to email-named keys. A record whose only email
-            # evidence is explicitly empty fails the condition; absent evidence
-            # stays conservative.
+            # then fall back to email-named keys. The fallback matches only keys
+            # whose HEAD token is "email" (customer_email, owner_email, ...), so
+            # email_hash / email_verified — which modify "email" but are not
+            # address fields — cannot flip the condition (review-3 #4). A record
+            # whose only email evidence is explicitly empty fails the condition;
+            # absent evidence stays conservative.
             if any(EMAIL_RE.search(str(v)) for v in fields.values()):
                 return True
-            email = PolicyEngine._field_by_name(fields, ("email", "user_email"), "email")
+            email = PolicyEngine._field_by_name(fields, ("email", "user_email"),
+                                                "email", head_only=True)
             if email is not None:
                 return bool(str(email).strip())
             return True

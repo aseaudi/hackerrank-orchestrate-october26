@@ -359,3 +359,88 @@ def test_email_condition_scans_values_and_variant_keys(engine):
     # no email evidence at all stays conservative (REDACT, not DELETE)
     assert action({"message": "delivery failed"}) == "REDACT"
     assert action({}) == "REDACT"
+
+
+def test_share_prefixed_keys_do_not_match_shared_condition(engine):
+    # Code review review-3 #4: token matching replaces raw substrings, so
+    # share_* keys (a count, a token, a scope) are not mistaken for the
+    # shared-context flag. Without shared evidence the condition stays
+    # conservative (REDACT); a real shared flag is found deterministically
+    # regardless of dict order.
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"],
+                         fields={"share_count": 5})
+    assert ev.required_action == "REDACT"
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"],
+                         fields={"share_count": 5, "is_shared": "false"})
+    assert ev.required_action == "DELETE"
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"],
+                         fields={"share_token": "abc", "shared_scope": "true"})
+    assert ev.required_action == "REDACT"
+
+
+def test_share_prefixed_keys_do_not_flip_attachment_condition(engine):
+    # Code review review-3 #4: rule_06 ownership must not be flipped by an
+    # unrelated share_* key. A real shared flag (even under a variant key)
+    # wins over share_token regardless of dict order; with no shared
+    # evidence at all the condition stays active.
+    ev = engine.evaluate("object_1", "support_platform", "SUPPORT_ATTACHMENT",
+                         ResourceState.PRESENT, [],
+                         fields={"share_token": "abc", "is_shared": "true"})
+    assert ev.required_action == "RETAIN"
+    ev = engine.evaluate("object_1", "support_platform", "SUPPORT_ATTACHMENT",
+                         ResourceState.PRESENT, [],
+                         fields={"share_count": 5})
+    assert ev.required_action == "DELETE"
+
+
+def test_email_modifier_keys_do_not_flip_email_condition(engine):
+    # Code review review-3 #4: the rule_11 fallback matches only keys whose
+    # head token is "email". email_hash / email_verified modify "email" but
+    # are not address fields: an empty one must not flip the condition to
+    # DELETE, and a non-empty one must not fabricate an address either.
+    rules_with_11 = RULES + [
+        DeletionRule(rule_id="rule_11", data_category="EMAIL_DELIVERY_LOG",
+                     condition="Log contains a user email address",
+                     required_action="REDACT"),
+    ]
+    policy = PolicyEngine(rules_with_11)
+
+    def action(fields):
+        return policy.evaluate("email_delivery_1", "notification_service",
+                               "EMAIL_DELIVERY_LOG", ResourceState.PRESENT, [],
+                               fields=fields).required_action
+
+    # an empty email_verified is not an empty address: stays conservative
+    assert action({"email_verified": ""}) == "REDACT"
+    assert action({"email_verified": "false"}) == "REDACT"
+    # a hash is not an address either
+    assert action({"email_hash": "deadbeefdeadbeefdeadbeef"}) == "REDACT"
+    # ... but a real address under a head-email key still fails the condition
+    assert action({"email_verified": "", "customer_email": ""}) == "DELETE"
+    # and an address anywhere in the record still triggers REDACT
+    assert action({"email_hash": "x", "message": "bounce for bob@example.com"}) == "REDACT"
+
+
+def test_condition_booleans_use_tri_state_parsing(engine):
+    # Code review review-3 #4: boolean conditions parse with the shared
+    # tri-state as_bool helper. Genuine booleans (incl. SQL 0/1 ints) drive
+    # the condition; uninterpretable values keep the conservative default.
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"],
+                         fields={"shared_context": 0})
+    assert ev.required_action == "DELETE"
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"],
+                         fields={"shared_context": "maybe"})
+    assert ev.required_action == "REDACT"
+    ev = engine.evaluate("object_1", "support_platform", "SUPPORT_ATTACHMENT",
+                         ResourceState.PRESENT, [],
+                         fields={"shared": 1})
+    assert ev.required_action == "RETAIN"
+    ev = engine.evaluate("object_1", "support_platform", "SUPPORT_ATTACHMENT",
+                         ResourceState.PRESENT, [],
+                         fields={"shared": "perhaps"})
+    assert ev.required_action == "DELETE"
