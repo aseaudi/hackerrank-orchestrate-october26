@@ -287,12 +287,12 @@ class TemporalReconstructor:
 
         # build timelines
         for rid in sorted(seeds):
-            tl = self._build_timeline(rid, audit_at)
+            tl = self.build_timeline(rid, audit_at)
             if tl is not None:
                 result.timelines[rid] = tl
         for a in link_acts:
             if a.resource_id and a.resource_id not in result.timelines:
-                tl = self._build_timeline(a.resource_id, audit_at)
+                tl = self.build_timeline(a.resource_id, audit_at)
                 if tl is not None:
                     tl.notes.append(f"Linked via {a.activity_id}: {a.details[:120]}")
                     result.timelines[a.resource_id] = tl
@@ -394,7 +394,7 @@ class TemporalReconstructor:
 
     # ------------------------------------------------------------------ timelines
 
-    def _build_timeline(self, resource_id: str, audit_at: datetime) -> Optional[ResourceTimeline]:
+    def build_timeline(self, resource_id: str, audit_at: datetime) -> Optional[ResourceTimeline]:
         all_obs = self.index.observations_for_resource(resource_id)
         # An observation belongs to this resource only if it IS the resource
         # (structured resource_id match) or it is an unattributed document mention

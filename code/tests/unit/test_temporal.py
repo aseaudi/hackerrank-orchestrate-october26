@@ -75,7 +75,7 @@ def test_activity_only_timeline_uses_family_category():
                            event_type="SYNC_RECORD", source_system="support_platform",
                            target_system="support_platform", resource_id="object_19",
                            reported_result="SUCCESS", details="")
-    tl = _recon([], [activity])._build_timeline("object_19", AUDIT)
+    tl = _recon([], [activity]).build_timeline("object_19", AUDIT)
     assert tl.category == "SUPPORT_ATTACHMENT"
 
 
@@ -88,14 +88,14 @@ def test_analytics_contact_lookup_is_marketing_profile():
 def test_account_404_is_absent():
     r = _recon([_obs(ObservationKind.RECORD_ABSENT, "account_001", "account_service",
                      rows=0, http_status="404")])
-    tl = r._build_timeline("account_001", AUDIT)
+    tl = r.build_timeline("account_001", AUDIT)
     assert tl.state == ResourceState.ABSENT
 
 
 def test_profile_200_is_present_with_exposed():
     r = _recon([_obs(ObservationKind.RECORD_PRESENT, "account_001", "account_service",
                      full_name="A B", email="a@b.com", phone="+1", email_hash="h")])
-    tl = r._build_timeline("account_001", AUDIT)
+    tl = r.build_timeline("account_001", AUDIT)
     assert tl.state == ResourceState.PRESENT
     assert "email" in tl.exposed_fields
 
@@ -103,57 +103,57 @@ def test_profile_200_is_present_with_exposed():
 def test_connector_enabled_states():
     r = _recon([_obs(ObservationKind.FIELD_VALUE, "data_flow_1", "integration_service",
                      enabled="true")])
-    tl = r._build_timeline("data_flow_1", AUDIT)
+    tl = r.build_timeline("data_flow_1", AUDIT)
     assert tl.state == ResourceState.ACTIVE
     r2 = _recon([_obs(ObservationKind.FIELD_VALUE, "data_flow_1", "integration_service",
                       enabled="false")])
-    assert r2._build_timeline("data_flow_1", AUDIT).state == ResourceState.DISABLED
+    assert r2.build_timeline("data_flow_1", AUDIT).state == ResourceState.DISABLED
 
 
 def test_restore_allowed_states():
     r = _recon([_obs(ObservationKind.FIELD_VALUE, "backup_1", "backup_service",
                      restore_allowed="true", archive_present="true")])
-    assert r._build_timeline("backup_1", AUDIT).state == ResourceState.ACTIVE
+    assert r.build_timeline("backup_1", AUDIT).state == ResourceState.ACTIVE
     r2 = _recon([_obs(ObservationKind.FIELD_VALUE, "backup_1", "backup_service",
                       restore_allowed="false")])
-    assert r2._build_timeline("backup_1", AUDIT).state == ResourceState.BLOCKED
+    assert r2.build_timeline("backup_1", AUDIT).state == ResourceState.BLOCKED
 
 
 def test_restore_decision_deny_allow():
     r = _recon([_obs(ObservationKind.FIELD_VALUE, "backup_2", "backup_service",
                      decision="deny", policy="privacy_deletion")])
-    assert r._build_timeline("backup_2", AUDIT).state == ResourceState.BLOCKED
+    assert r.build_timeline("backup_2", AUDIT).state == ResourceState.BLOCKED
     r2 = _recon([_obs(ObservationKind.FIELD_VALUE, "backup_2", "backup_service",
                       decision="allow")])
-    assert r2._build_timeline("backup_2", AUDIT).state == ResourceState.ACTIVE
+    assert r2.build_timeline("backup_2", AUDIT).state == ResourceState.ACTIVE
 
 
 def test_analytics_identifier_presence():
     exposed = _recon([_obs(ObservationKind.RECORD_PRESENT, "analytics_1",
                            "analytics_platform", email="a@b.com", phone=None)])
-    tl = exposed._build_timeline("analytics_1", AUDIT)
+    tl = exposed.build_timeline("analytics_1", AUDIT)
     assert tl.state == ResourceState.PRESENT and "email" in tl.exposed_fields
     clean = _recon([_obs(ObservationKind.RECORD_PRESENT, "analytics_1",
                          "analytics_platform", email=None, phone=None, email_hash=None)])
-    assert clean._build_timeline("analytics_1", AUDIT).state == ResourceState.ANONYMIZED
+    assert clean.build_timeline("analytics_1", AUDIT).state == ResourceState.ANONYMIZED
 
 
 def test_tombstone_states():
     exposed = _recon([_obs(ObservationKind.RECORD_PRESENT, "tombstone_1", "identity_service",
                            name="A", email="a@b.com", phone=None, email_hash=None)])
-    assert exposed._build_timeline("tombstone_1", AUDIT).state == ResourceState.PRESENT
+    assert exposed.build_timeline("tombstone_1", AUDIT).state == ResourceState.PRESENT
     clean = _recon([_obs(ObservationKind.RECORD_PRESENT, "tombstone_1", "identity_service",
                          name=None, email=None, phone=None, email_hash=None)])
-    assert clean._build_timeline("tombstone_1", AUDIT).state == ResourceState.REDACTED
+    assert clean.build_timeline("tombstone_1", AUDIT).state == ResourceState.REDACTED
 
 
 def test_support_message_states():
     exposed = _recon([_obs(ObservationKind.RECORD_PRESENT, "support_1", "support_platform",
                            requester_email="a@b.com", requester_name=None)])
-    assert exposed._build_timeline("support_1", AUDIT).state == ResourceState.PRESENT
+    assert exposed.build_timeline("support_1", AUDIT).state == ResourceState.PRESENT
     redacted = _recon([_obs(ObservationKind.RECORD_PRESENT, "support_1", "support_platform",
                             requester_email=None, requester_name=None, requester_phone=None)])
-    assert redacted._build_timeline("support_1", AUDIT).state == ResourceState.REDACTED
+    assert redacted.build_timeline("support_1", AUDIT).state == ResourceState.REDACTED
 
 
 def test_support_message_non_requester_identifier_blocks_redacted():
@@ -161,7 +161,7 @@ def test_support_message_non_requester_identifier_blocks_redacted():
     # still exposing identifiers and must not be marked REDACTED.
     tl = _recon([_obs(ObservationKind.RECORD_PRESENT, "support_1", "support_platform",
                       requester_email=None, requester_name=None, requester_phone=None,
-                      email="a@b.com")])._build_timeline("support_1", AUDIT)
+                      email="a@b.com")]).build_timeline("support_1", AUDIT)
     assert tl.state == ResourceState.PRESENT
     assert "email" in tl.exposed_fields
     # customer_reference alone is a stable internal reference preserved after
@@ -169,7 +169,7 @@ def test_support_message_non_requester_identifier_blocks_redacted():
     ref_only = _recon([_obs(ObservationKind.RECORD_PRESENT, "support_1",
                             "support_platform", requester_email=None, requester_name=None,
                             requester_phone=None, customer_reference="user_01")]) \
-        ._build_timeline("support_1", AUDIT)
+        .build_timeline("support_1", AUDIT)
     assert ref_only.state == ResourceState.REDACTED
 
 
@@ -178,13 +178,13 @@ def test_product_telemetry_states():
     # PRESENT with exposed fields; no identifiers -> ANONYMIZED (not PRESENT).
     exposed = _recon([_obs(ObservationKind.RECORD_PRESENT, "telemetry_1",
                            "analytics_platform", email="a@b.com", customer_reference="user_01")]) \
-        ._build_timeline("telemetry_1", AUDIT)
+        .build_timeline("telemetry_1", AUDIT)
     assert exposed.state == ResourceState.PRESENT
     assert "email" in exposed.exposed_fields
     clean = _recon([_obs(ObservationKind.RECORD_PRESENT, "telemetry_1",
                          "analytics_platform", email=None, customer_reference=None,
                          user_id=None)]) \
-        ._build_timeline("telemetry_1", AUDIT)
+        .build_timeline("telemetry_1", AUDIT)
     assert clean.state == ResourceState.ANONYMIZED
 
 
@@ -193,19 +193,19 @@ def test_result_column_backup_states():
     # carry the restore state in `result`; it must not collapse to PRESENT
     r = _recon([_obs(ObservationKind.RECORD_PRESENT, "backup_1", "backup_service",
                      result="ACTIVE", subject_reference="a@b.com")])
-    assert r._build_timeline("backup_1", AUDIT).state == ResourceState.ACTIVE
+    assert r.build_timeline("backup_1", AUDIT).state == ResourceState.ACTIVE
     r2 = _recon([_obs(ObservationKind.RECORD_PRESENT, "backup_1", "backup_service",
                       result="BLOCKED")])
-    assert r2._build_timeline("backup_1", AUDIT).state == ResourceState.BLOCKED
+    assert r2.build_timeline("backup_1", AUDIT).state == ResourceState.BLOCKED
 
 
 def test_result_column_data_flow_states():
     active = _recon([_obs(ObservationKind.RECORD_PRESENT, "data_flow_1",
                           "integration_service", result="ACTIVE")])
-    assert active._build_timeline("data_flow_1", AUDIT).state == ResourceState.ACTIVE
+    assert active.build_timeline("data_flow_1", AUDIT).state == ResourceState.ACTIVE
     disabled = _recon([_obs(ObservationKind.RECORD_PRESENT, "data_flow_1",
                             "integration_service", result="DISABLED")])
-    assert disabled._build_timeline("data_flow_1", AUDIT).state == ResourceState.DISABLED
+    assert disabled.build_timeline("data_flow_1", AUDIT).state == ResourceState.DISABLED
 
 
 def test_result_column_identifiable_is_not_anonymized():
@@ -213,12 +213,12 @@ def test_result_column_identifiable_is_not_anonymized():
     # anonymized/redacted" heuristic, which would silently satisfy the policy
     tl = _recon([_obs(ObservationKind.RECORD_PRESENT, "analytics_1",
                       "analytics_platform", result="IDENTIFIABLE",
-                      subject_reference="a@b.com")])._build_timeline("analytics_1", AUDIT)
+                      subject_reference="a@b.com")]).build_timeline("analytics_1", AUDIT)
     assert tl.state == ResourceState.PRESENT
     assert tl.exposed_fields
     support = _recon([_obs(ObservationKind.RECORD_PRESENT, "support_1",
                            "support_platform", result="REDACTED",
-                           requester_email="a@b.com")])._build_timeline("support_1", AUDIT)
+                           requester_email="a@b.com")]).build_timeline("support_1", AUDIT)
     assert support.state == ResourceState.REDACTED
 
 
@@ -227,22 +227,22 @@ def test_result_column_lookup_outcomes_keep_heuristics():
     # existing kind and per-category heuristics still govern them
     export = _recon([_obs(ObservationKind.RECORD_PRESENT, "export_1", "export_service",
                           result="FOUND", available="false")])
-    assert export._build_timeline("export_1", AUDIT).state == ResourceState.ABSENT
+    assert export.build_timeline("export_1", AUDIT).state == ResourceState.ABSENT
     hit = _recon([_obs(ObservationKind.RECORD_PRESENT, "search_1", "search_service",
                        result="hit")])
-    assert hit._build_timeline("search_1", AUDIT).state == ResourceState.PRESENT
+    assert hit.build_timeline("search_1", AUDIT).state == ResourceState.PRESENT
 
 
 def test_state_column_takes_precedence_over_result():
     tl = _recon([_obs(ObservationKind.RECORD_PRESENT, "backup_1", "backup_service",
-                      state="BLOCKED", result="ACTIVE")])._build_timeline("backup_1", AUDIT)
+                      state="BLOCKED", result="ACTIVE")]).build_timeline("backup_1", AUDIT)
     assert tl.state == ResourceState.BLOCKED
 
 
 def test_audit_record_is_present_retained():
     r = _recon([_obs(ObservationKind.RECORD_PRESENT, "audit_record_1", "security_service",
                      rows=1, subject_reference="user_01", retention_until="2034-01-01")])
-    assert r._build_timeline("audit_record_1", AUDIT).state == ResourceState.PRESENT
+    assert r.build_timeline("audit_record_1", AUDIT).state == ResourceState.PRESENT
 
 
 def test_manifest_time_governs_eligibility():
@@ -251,7 +251,7 @@ def test_manifest_time_governs_eligibility():
     r = _recon([_obs(ObservationKind.RECORD_PRESENT, "account_001", "account_service",
                      captured=later_manifest, observed=datetime(2026, 9, 10, tzinfo=timezone.utc),
                      email="a@b.com")])
-    tl = r._build_timeline("account_001", AUDIT)
+    tl = r.build_timeline("account_001", AUDIT)
     assert tl.state == ResourceState.UNKNOWN  # nothing eligible
 
 
@@ -261,7 +261,7 @@ def test_latest_eligible_observation_wins():
     new = _obs(ObservationKind.RECORD_ABSENT, "account_001", "account_service",
                captured=datetime(2026, 9, 10, tzinfo=timezone.utc), rows=0)
     r = _recon([old, new])
-    tl = r._build_timeline("account_001", AUDIT)
+    tl = r.build_timeline("account_001", AUDIT)
     assert tl.state == ResourceState.ABSENT
     assert tl.conflict
 
@@ -271,7 +271,7 @@ def test_reference_from_other_resource_is_not_state_evidence():
     doc = _obs(ObservationKind.RECORD_PRESENT, "search_001", "search_service",
                display_name="X", email="a@b.com", source_resource_id="account_006")
     r = _recon([doc])
-    tl = r._build_timeline("account_006", AUDIT)
+    tl = r.build_timeline("account_006", AUDIT)
     assert tl is None or tl.state == ResourceState.UNKNOWN
 
 
@@ -281,7 +281,7 @@ def test_delete_success_claim_does_not_establish_absence_when_unobserved():
                         target_system="account_service", resource_id="account_006",
                         reported_result="SUCCESS", details="")]
     r = _recon([], acts)
-    tl = r._build_timeline("account_006", AUDIT)
+    tl = r.build_timeline("account_006", AUDIT)
     assert tl.state == ResourceState.UNKNOWN
     assert any("activity claims only" in n for n in tl.notes)
 
@@ -294,7 +294,7 @@ def test_activity_claim_not_overriding_observation():
     obs = [_obs(ObservationKind.RECORD_PRESENT, "account_005", "account_service",
                 captured=datetime(2026, 9, 2, tzinfo=timezone.utc), email="a@b.com")]
     r = _recon(obs, acts)
-    tl = r._build_timeline("account_005", AUDIT)
+    tl = r.build_timeline("account_005", AUDIT)
     assert tl.state == ResourceState.PRESENT  # observation wins over claim
 
 
@@ -394,8 +394,8 @@ def test_risk_activity_checks_establish_citable_states():
     ]
     index = FakeIndex([], activities)
     recon = TemporalReconstructor(index)
-    flow = recon._build_timeline("data_flow_001", AUDIT)
-    backup = recon._build_timeline("backup_001", AUDIT)
+    flow = recon.build_timeline("data_flow_001", AUDIT)
+    backup = recon.build_timeline("backup_001", AUDIT)
     assert (flow.state, flow.state_evidence_id) == (ResourceState.ACTIVE, "activity_flow_check")
     assert (backup.state, backup.state_evidence_id) == (ResourceState.ACTIVE, "activity_restore_check")
 
@@ -409,7 +409,7 @@ def test_sync_after_delete_marks_recreation_risk():
                     "SYNC_RECORD", "account_service", "analytics_platform",
                     "analytics_001", "SUCCESS", "synced"),
     ]
-    tl = TemporalReconstructor(FakeIndex([], activities))._build_timeline("analytics_001", AUDIT)
+    tl = TemporalReconstructor(FakeIndex([], activities)).build_timeline("analytics_001", AUDIT)
     assert tl.state == ResourceState.PRESENT
     assert tl.state_evidence_id == "activity_sync"
 
@@ -440,7 +440,7 @@ def test_policy_intent_empty_is_none():
 
 
 def test_timeline_exposes_policy_intent_from_retain_activity():
-    tl = _recon([], [_act("RETAIN_RECORD", rid="audit_record_1")])._build_timeline(
+    tl = _recon([], [_act("RETAIN_RECORD", rid="audit_record_1")]).build_timeline(
         "audit_record_1", AUDIT)
     assert tl is not None and tl.policy_intent == "RETAIN"
 
@@ -450,7 +450,7 @@ def test_timeline_policy_intent_excludes_post_audit_activity():
                  t=datetime(2026, 9, 1, tzinfo=timezone.utc))
     late = _act("DELETE_RECORD", rid="analytics_1",
                 t=datetime(2026, 9, 20, tzinfo=timezone.utc))  # after AUDIT (9/15)
-    tl = _recon([], [early, late])._build_timeline("analytics_1", AUDIT)
+    tl = _recon([], [early, late]).build_timeline("analytics_1", AUDIT)
     assert tl.policy_intent == "ANONYMIZE"
 
 
@@ -491,7 +491,7 @@ def test_subject_grounded_admits_resource_containing_subject_identifier():
     ob = _obs(ObservationKind.RECORD_PRESENT, "account_001", "account_service",
               email="a@b.com", customer_reference="user_01")
     recon = TemporalReconstructor(_scoped_index([ob]))
-    tl = recon._build_timeline("account_001", AUDIT)
+    tl = recon.build_timeline("account_001", AUDIT)
     assert recon.subject_grounded("account_001", tl, IDENT, AUDIT)
 
 
@@ -499,7 +499,7 @@ def test_subject_grounded_via_user_reference_only():
     ob = _obs(ObservationKind.RECORD_PRESENT, "audit_record_1", "security_service",
               subject_reference="user_01", event_name="deletion_reviewed")
     recon = TemporalReconstructor(_scoped_index([ob]))
-    tl = recon._build_timeline("audit_record_1", AUDIT)
+    tl = recon.build_timeline("audit_record_1", AUDIT)
     assert recon.subject_grounded("audit_record_1", tl, IDENT, AUDIT)
 
 
@@ -507,7 +507,7 @@ def test_subject_grounded_rejects_unrelated_user_resource():
     decoy = _obs(ObservationKind.RECORD_PRESENT, "export_099", "export_service",
                  owner_email="other@z.com", customer_reference="user_99")
     recon = TemporalReconstructor(_scoped_index([decoy]))
-    tl = recon._build_timeline("export_099", AUDIT)
+    tl = recon.build_timeline("export_099", AUDIT)
     assert tl is not None and tl.observations  # eligible evidence exists...
     assert not recon.subject_grounded("export_099", tl, IDENT, AUDIT)  # ...but no subject link
 
@@ -520,7 +520,7 @@ def test_subject_grounded_accepts_subject_link_activity():
     ob = _obs(ObservationKind.FIELD_VALUE, "backup_001", "backup_service",
               restore_allowed="true")
     recon = TemporalReconstructor(_scoped_index([ob], [link]))
-    tl = recon._build_timeline("backup_001", AUDIT)
+    tl = recon.build_timeline("backup_001", AUDIT)
     assert recon.subject_grounded("backup_001", tl, IDENT, AUDIT)
 
 
@@ -532,7 +532,7 @@ def test_subject_grounded_rejects_other_users_link_activity():
     ob = _obs(ObservationKind.FIELD_VALUE, "backup_001", "backup_service",
               restore_allowed="true")
     recon = TemporalReconstructor(_scoped_index([ob], [link]))
-    tl = recon._build_timeline("backup_001", AUDIT)
+    tl = recon.build_timeline("backup_001", AUDIT)
     assert not recon.subject_grounded("backup_001", tl, IDENT, AUDIT)
 
 
@@ -540,5 +540,5 @@ def test_subject_grounded_ignores_post_audit_evidence():
     ob = _obs(ObservationKind.RECORD_PRESENT, "account_001", "account_service",
               captured=datetime(2026, 9, 20, tzinfo=timezone.utc), email="a@b.com")
     recon = TemporalReconstructor(_scoped_index([ob]))
-    tl = recon._build_timeline("account_001", AUDIT)
+    tl = recon.build_timeline("account_001", AUDIT)
     assert not recon.subject_grounded("account_001", tl, IDENT, AUDIT)

@@ -362,7 +362,7 @@ class StepPlanner:
                                   p.evidence_id if status == "COMPLETE" else ""))
 
         # ---- deterministic ordering + numbering
-        steps = self._order(steps)
+        steps = self.order_steps(steps)
         for i, s in enumerate(steps, start=1):
             s.step_no = i
         return Plan(status=status, steps=steps, resources=list(planned.values()),
@@ -374,7 +374,7 @@ class StepPlanner:
                     operation=operation, state=state, evidence_id=evidence_id)
 
     @staticmethod
-    def _order(steps: list[Step]) -> list[Step]:
+    def order_steps(steps: list[Step]) -> list[Step]:
         def key(s: Step):
             if s.phase == Phase.FINDING:
                 op_order = FINDING_OP_ORDER.get(s.operation, 99)

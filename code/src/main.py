@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .batch import BatchRunner
 from .config import AppConfig, REPO_ROOT
-from .graph.workflow import WorkflowDeps
+from .graph.workflow import WorkflowDeps, evaluate_timelines
 from .ingestion.index import EvidenceIndex
 from .llm.client import LLMClient
 from .llm.usage import UsageLedger
@@ -174,12 +174,7 @@ def _dry_run(index: EvidenceIndex, requests, args) -> int:
         if not rec.timelines:
             stats["empty_cluster"] += 1
         stats["clusters"] += len(rec.timelines)
-        for rid, tl in rec.timelines.items():
-            ev = engine.evaluate(rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
-                                 fields=(tl.latest_observation.fields
-                                         if tl.latest_observation else {}),
-                                 audit_at=req.audit_at,
-                                 policy_intent=tl.policy_intent)
+        for ev in evaluate_timelines(engine, rec, req.audit_at).values():
             if not ev.satisfied and ev.violation:
                 stats["violations"] += 1
     print(json.dumps(stats, indent=2))

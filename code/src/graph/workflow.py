@@ -20,7 +20,7 @@ from ..output.validator import validate_steps, _evidence_ok
 from ..policies.engine import PolicyEngine
 from ..planning.citations import CitationResolver
 from ..planning.planner import StepPlanner, VERIFY_OP_FOR_STATE
-from ..temporal.reconstructor import TemporalReconstructor
+from ..temporal.reconstructor import ReconstructedCase, TemporalReconstructor
 
 log = logging.getLogger("ghost.graph")
 
@@ -55,6 +55,24 @@ class WorkflowDeps:
         # resolve()/refresh() are lock-guarded, so one resolver is safely shared
         # across batch worker threads; building it per case re-indexed every row.
         self.identity_resolver = IdentityResolver(index)
+
+
+def evaluate_timelines(engine: PolicyEngine, rec: ReconstructedCase,
+                       audit_at) -> dict:
+    """Evaluate the deletion policy for every timeline in a reconstructed case.
+
+    The evaluate-all-timelines call is shared by the policy node, the
+    investigator's post-vision re-evaluation, and the dry-run smoke test so the
+    safety-critical evaluation inputs (fields, audit_at, policy_intent) live in
+    exactly one place and cannot drift between call sites (code review #16)."""
+    return {
+        rid: engine.evaluate(
+            rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
+            fields=(tl.latest_observation.fields if tl.latest_observation else {}),
+            audit_at=audit_at,
+            policy_intent=tl.policy_intent)
+        for rid, tl in rec.timelines.items()
+    }
 
 
 def build_graph(deps: WorkflowDeps):
@@ -127,13 +145,7 @@ def build_graph(deps: WorkflowDeps):
 
     def evaluate_policy_node(state: CaseGraphState) -> CaseGraphState:
         rec = state["rec"]
-        evaluations = {}
-        for rid, tl in rec.timelines.items():
-            evaluations[rid] = deps.engine.evaluate(
-                rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
-                fields=(tl.latest_observation.fields if tl.latest_observation else {}),
-                audit_at=state["request"].audit_at,
-                policy_intent=tl.policy_intent)
+        evaluations = evaluate_timelines(deps.engine, rec, state["request"].audit_at)
         diags = dict(state.get("diagnostics", {}))
         diags["policy"] = {rid: {"category": tl.category, "state": tl.state.value,
                                  "satisfied": ev.satisfied,
@@ -173,13 +185,7 @@ def build_graph(deps: WorkflowDeps):
                 # shared index; rebuild the case's cluster so newly surfaced
                 # resource tokens and mention evidence reach the planner.
                 rec = deps.reconstructor.discover_cluster(state["identity"], req.audit_at)
-                evaluations = {
-                    rid: deps.engine.evaluate(
-                        rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
-                        fields=(tl.latest_observation.fields if tl.latest_observation else {}),
-                        audit_at=req.audit_at, policy_intent=tl.policy_intent)
-                    for rid, tl in rec.timelines.items()
-                }
+                evaluations = evaluate_timelines(deps.engine, rec, req.audit_at)
                 update["rec"] = rec
                 update["evaluations"] = evaluations
             added = []
@@ -188,7 +194,7 @@ def build_graph(deps: WorkflowDeps):
                 rid = resource_judgement.resource_id
                 if rid in new_timelines:
                     continue
-                timeline = deps.reconstructor._build_timeline(rid, req.audit_at)
+                timeline = deps.reconstructor.build_timeline(rid, req.audit_at)
                 if timeline is None or not (timeline.observations or timeline.mentions):
                     continue
                 if not deps.reconstructor.subject_grounded(
@@ -280,6 +286,44 @@ def build_graph(deps: WorkflowDeps):
             return "fail_case"
         return "finalize"
 
+    def _restate_complete_if_citable(status, steps, plan, req, excluded=frozenset()):
+        """Re-state a finding-less INCOMPLETE as COMPLETE over the verifications
+        the validator will accept.
+
+        Shared by ``repair_case`` and ``_deterministic_fallback`` so this
+        safety-critical completion decision lives in exactly one place (code
+        review #16). Returns ``(new_status, new_steps, citable_ids)`` when the
+        case can be honestly re-stated, otherwise ``None``.
+
+        ``excluded`` lists resources whose steps were dropped upstream (e.g. an
+        uncited finding) and must not be re-admitted as completions.
+        """
+        if status != "INCOMPLETE" or plan is None:
+            return None
+        if any(s.phase == Phase.FINDING for s in steps):
+            return None
+        if any(p.violated for p in plan.resources) or \
+                any(p.coverage_gap for p in plan.resources):
+            return None
+        citable = []
+        for p in plan.resources:
+            if p.resource_id in excluded or p.violated or p.coverage_gap or \
+                    p.state == ResourceState.UNKNOWN:
+                continue
+            if not p.evidence_id or not _evidence_ok(p.evidence_id, req, deps.index):
+                continue
+            verify = p.verify_op or VERIFY_OP_FOR_STATE.get(p.state)
+            if verify:
+                citable.append((verify, p))
+        if not citable:
+            return None
+        new_steps = StepPlanner.order_steps([
+            Step(step_no=0, phase=Phase.VERIFICATION, system_id=p.system_id,
+                 resource_id=p.resource_id, operation=op,
+                 state=VERIFICATION_OPERATIONS[op], evidence_id=p.evidence_id)
+            for op, p in citable])
+        return "COMPLETE", new_steps, sorted(p.resource_id for _, p in citable)
+
     def repair_case(state: CaseGraphState) -> CaseGraphState:
         """Repair deterministic output defects without asking the LLM again."""
         req: DeletionRequest = state["request"]
@@ -356,32 +400,15 @@ def build_graph(deps: WorkflowDeps):
         # re-state the case as COMPLETE over the verifications the validator will
         # accept; resources without provable state stay out and are recorded for
         # manual review. Otherwise leave the defect for the bounded fail path.
-        if state_status == "INCOMPLETE" and plan is not None and \
-                not any(s.phase == Phase.FINDING for s in steps) and \
-                not any(p.violated for p in plan.resources) and \
-                not any(p.coverage_gap for p in plan.resources):
-            excluded = uncited_finding_resources | bad_verification_resources
-            citable = []
-            for p in plan.resources:
-                if p.resource_id in excluded or p.violated or p.coverage_gap or \
-                        p.state == ResourceState.UNKNOWN:
-                    continue
-                if not p.evidence_id or not _evidence_ok(p.evidence_id, req, deps.index):
-                    continue
-                verify = p.verify_op or VERIFY_OP_FOR_STATE.get(p.state)
-                if verify:
-                    citable.append((verify, p))
-            if citable:
-                steps = StepPlanner._order([
-                    Step(step_no=0, phase=Phase.VERIFICATION, system_id=p.system_id,
-                         resource_id=p.resource_id, operation=op,
-                         state=VERIFICATION_OPERATIONS[op], evidence_id=p.evidence_id)
-                    for op, p in citable])
-                state_status = "COMPLETE"
-                diagnostics.setdefault("coverage_concerns", []).append(
-                    "no grounded finding; re-stated COMPLETE over cited verifications "
-                    f"for: {sorted(p.resource_id for _, p in citable)}")
-                diagnostics["manual_review"] = True
+        restated = _restate_complete_if_citable(
+            state_status, steps, plan, req,
+            excluded=uncited_finding_resources | bad_verification_resources)
+        if restated is not None:
+            state_status, steps, citable_ids = restated
+            diagnostics.setdefault("coverage_concerns", []).append(
+                "no grounded finding; re-stated COMPLETE over cited verifications "
+                f"for: {citable_ids}")
+            diagnostics["manual_review"] = True
 
         for i, step in enumerate(steps, start=1):
             step.step_no = i
@@ -444,25 +471,9 @@ def build_graph(deps: WorkflowDeps):
         status, steps = plan.status, list(plan.steps)
         # A finding-less INCOMPLETE has no contract-valid shape; re-state it as
         # COMPLETE over the cited verifications when the evidence allows.
-        if status == "INCOMPLETE" and not any(s.phase == Phase.FINDING for s in steps) and \
-                not any(p.violated for p in plan.resources) and \
-                not any(p.coverage_gap for p in plan.resources):
-            citable = []
-            for p in plan.resources:
-                if p.violated or p.coverage_gap or p.state == ResourceState.UNKNOWN:
-                    continue
-                if not p.evidence_id or not _evidence_ok(p.evidence_id, req, deps.index):
-                    continue
-                verify = p.verify_op or VERIFY_OP_FOR_STATE.get(p.state)
-                if verify:
-                    citable.append((verify, p))
-            if citable:
-                steps = StepPlanner._order([
-                    Step(step_no=0, phase=Phase.VERIFICATION, system_id=p.system_id,
-                         resource_id=p.resource_id, operation=op,
-                         state=VERIFICATION_OPERATIONS[op], evidence_id=p.evidence_id)
-                    for op, p in citable])
-                status = "COMPLETE"
+        restated = _restate_complete_if_citable(status, steps, plan, req)
+        if restated is not None:
+            status, steps, _citable_ids = restated
         for i, step in enumerate(steps, start=1):
             step.step_no = i
         if validate_steps(status, steps, req, deps.index):
