@@ -115,9 +115,16 @@ def _cached_text(path: Path, tool: str, args: list[str]) -> str:
             if cached.strip():
                 return cached
         proc = subprocess.run([tool, str(path), "-", *args], capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0:
+            # A failed tool run must not be cached as a valid extraction; return a
+            # diagnostic and let a later run retry (code review #20).
+            return (f"[{tool} failed rc={proc.returncode}: "
+                    f"{(proc.stderr or '').strip()[:200]}]")
         text = proc.stdout or ""
         if not text.strip():
-            text = f"[{tool} produced no output rc={proc.returncode}]"
+            # Succeeded but empty: an empty result is not worth caching (the
+            # cache-read path ignores blank entries anyway).
+            return f"[{tool} produced no output rc={proc.returncode}]"
         cache_file.write_text(text, encoding="utf-8")
         return text
 

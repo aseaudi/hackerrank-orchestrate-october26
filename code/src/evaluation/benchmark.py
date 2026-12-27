@@ -13,11 +13,12 @@ from ..models import CaseResult
 def _load_golden(dataset_dir: Path) -> dict[str, dict]:
     golden = {}
     path = dataset_dir / "sample_output.csv"
-    for row in csv.DictReader(open(path, encoding="utf-8")):
-        golden[row["case_id"]] = {
-            "status": row["deletion_status"],
-            "steps": json.loads(row["steps_json"]),
-        }
+    with open(path, encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            golden[row["case_id"]] = {
+                "status": row["deletion_status"],
+                "steps": json.loads(row["steps_json"]),
+            }
     return golden
 
 

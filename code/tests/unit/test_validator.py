@@ -93,3 +93,34 @@ def test_activity_citation_must_exist_and_precede_audit():
     assert not validate_steps("COMPLETE", [old], request, index)
     assert validate_steps("COMPLETE", [late], request, index)
     assert validate_steps("COMPLETE", [missing], request, index)
+
+
+def test_evidence_ok_uses_preindex_when_available():
+    """When the index exposes the O(1) id pre-indexes, _evidence_ok must consult
+    them (code review #20). The activities/identity_changes lists are deliberately
+    left empty so a result can only come from the pre-index, proving it is used."""
+    from src.output.validator import _evidence_ok
+    request = _request()  # audit_at = 2026-09-15
+    act_old = SimpleNamespace(activity_id="activity_old",
+                              event_time=datetime(2026, 9, 1, tzinfo=timezone.utc))
+    audit_old = SimpleNamespace(audit_id="audit_old",
+                                event_time=datetime(2026, 9, 1, tzinfo=timezone.utc))
+    index = SimpleNamespace(
+        evidence_files={}, activities=[], identity_changes=[],
+        _act_by_id={"activity_old": act_old},
+        _audit_by_id={"audit_old": audit_old})
+    assert _evidence_ok("activity_old", request, index) is True
+    assert _evidence_ok("activity_missing", request, index) is False
+    assert _evidence_ok("audit_old", request, index) is True
+    assert _evidence_ok("audit_missing", request, index) is False
+
+
+def test_evidence_ok_preindex_respects_audit_cutoff():
+    """A pre-indexed activity/audit row after audit_at must still be rejected."""
+    from src.output.validator import _evidence_ok
+    request = _request()  # audit_at = 2026-09-15
+    act_late = SimpleNamespace(activity_id="activity_late",
+                               event_time=datetime(2026, 9, 16, tzinfo=timezone.utc))
+    index = SimpleNamespace(evidence_files={}, activities=[], identity_changes=[],
+                            _act_by_id={"activity_late": act_late}, _audit_by_id={})
+    assert _evidence_ok("activity_late", request, index) is False

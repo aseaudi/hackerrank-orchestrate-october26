@@ -51,6 +51,10 @@ class EvidenceIndex:
         self._obs_by_resource: dict[str, set[int]] = defaultdict(set)
         self._act_by_resource: dict[str, list[ActivityRow]] = defaultdict(list)
         self._act_by_key: dict[str, list[ActivityRow]] = defaultdict(list)
+        # id -> row pre-indexes so validators can look up a cited activity/audit
+        # id in O(1) instead of scanning every row per step (code review #20)
+        self._act_by_id: dict[str, ActivityRow] = {}
+        self._audit_by_id: dict[str, IdentityChange] = {}
         self._lock = threading.RLock()
         self._built = False
 
@@ -58,28 +62,35 @@ class EvidenceIndex:
 
     def build(self) -> "EvidenceIndex":
         ds = self.dataset_dir
-        for row in csv.DictReader(open(ds / "evidence_files.csv", encoding="utf-8")):
-            ef = EvidenceFile(file_id=row["file_id"], file_path=row["file_path"],
-                              origin=row["origin"], captured_at=parse_ts(row["captured_at"]))
-            self.evidence_files[ef.file_id] = ef
-        for row in csv.DictReader(open(ds / "user_identities.csv", encoding="utf-8")):
-            self.identities[row["user_id"]] = row
-        for row in csv.DictReader(open(ds / "user_audit_log.csv", encoding="utf-8")):
-            self.identity_changes.append(IdentityChange(
-                audit_id=row["audit_id"], user_id=row["user_id"],
-                event_time=parse_ts(row["event_time"]), field_name=row["field_name"],
-                old_value=row["old_value"], new_value=row["new_value"]))
-        for row in csv.DictReader(open(ds / "system_activity.csv", encoding="utf-8")):
-            act = ActivityRow(
-                activity_id=row["activity_id"], event_time=parse_ts(row["event_time"]),
-                event_type=row["event_type"], source_system=row["source_system"],
-                target_system=row["target_system"], resource_id=row["resource_id"],
-                reported_result=row["reported_result"], details=row["details"])
-            self.activities.append(act)
-            if act.resource_id:
-                self._act_by_resource[act.resource_id].append(act)
-            for key in self._activity_keys(act):
-                self._act_by_key[key].append(act)
+        with open(ds / "evidence_files.csv", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                ef = EvidenceFile(file_id=row["file_id"], file_path=row["file_path"],
+                                  origin=row["origin"], captured_at=parse_ts(row["captured_at"]))
+                self.evidence_files[ef.file_id] = ef
+        with open(ds / "user_identities.csv", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                self.identities[row["user_id"]] = row
+        with open(ds / "user_audit_log.csv", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                ic = IdentityChange(
+                    audit_id=row["audit_id"], user_id=row["user_id"],
+                    event_time=parse_ts(row["event_time"]), field_name=row["field_name"],
+                    old_value=row["old_value"], new_value=row["new_value"])
+                self.identity_changes.append(ic)
+                self._audit_by_id[ic.audit_id] = ic
+        with open(ds / "system_activity.csv", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                act = ActivityRow(
+                    activity_id=row["activity_id"], event_time=parse_ts(row["event_time"]),
+                    event_type=row["event_type"], source_system=row["source_system"],
+                    target_system=row["target_system"], resource_id=row["resource_id"],
+                    reported_result=row["reported_result"], details=row["details"])
+                self.activities.append(act)
+                self._act_by_id[act.activity_id] = act
+                if act.resource_id:
+                    self._act_by_resource[act.resource_id].append(act)
+                for key in self._activity_keys(act):
+                    self._act_by_key[key].append(act)
 
         for ef in self.evidence_files.values():
             try:
@@ -296,16 +307,17 @@ class EvidenceIndex:
 
     def load_requests(self, filename: str = "deletion_requests.csv") -> list[DeletionRequest]:
         out = []
-        for row in csv.DictReader(open(self.dataset_dir / filename, encoding="utf-8")):
-            out.append(DeletionRequest(
-                case_id=row["case_id"], email=row["email"],
-                requested_at=parse_ts(row["requested_at"]),
-                reported_status=row["reported_status"],
-                reported_at=parse_ts(row["reported_at"]),
-                audit_at=parse_ts(row["audit_at"]),
-                request_text=row["request_text"]))
+        with open(self.dataset_dir / filename, encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                out.append(DeletionRequest(
+                    case_id=row["case_id"], email=row["email"],
+                    requested_at=parse_ts(row["requested_at"]),
+                    reported_status=row["reported_status"],
+                    reported_at=parse_ts(row["reported_at"]),
+                    audit_at=parse_ts(row["audit_at"]),
+                    request_text=row["request_text"]))
         return out
 
     def load_rules(self) -> list[DeletionRule]:
-        return [DeletionRule(**row) for row in
-                csv.DictReader(open(self.dataset_dir / "deletion_rules.csv", encoding="utf-8"))]
+        with open(self.dataset_dir / "deletion_rules.csv", encoding="utf-8") as fh:
+            return [DeletionRule(**row) for row in csv.DictReader(fh)]

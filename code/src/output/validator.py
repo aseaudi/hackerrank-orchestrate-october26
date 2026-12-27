@@ -97,12 +97,18 @@ def _evidence_ok(evidence_id: str, request, index: EvidenceIndex) -> bool:
             return False
         return ef.captured_at is not None and ef.captured_at <= request.audit_at
     if evidence_id.startswith(("activity_", "audit_")):
+        # Prefer the O(1) id pre-index when the index provides one; fall back to
+        # a linear scan so lightweight/fake index objects still validate.
         if evidence_id.startswith("activity_"):
-            rows = getattr(index, "activities", [])
-            row = next((a for a in rows if a.activity_id == evidence_id), None)
+            by_id = getattr(index, "_act_by_id", None)
+            row = (by_id.get(evidence_id) if by_id is not None else
+                   next((a for a in getattr(index, "activities", [])
+                         if a.activity_id == evidence_id), None))
         else:
-            rows = getattr(index, "identity_changes", [])
-            row = next((a for a in rows if a.audit_id == evidence_id), None)
+            by_id = getattr(index, "_audit_by_id", None)
+            row = (by_id.get(evidence_id) if by_id is not None else
+                   next((a for a in getattr(index, "identity_changes", [])
+                         if a.audit_id == evidence_id), None))
         event_time = getattr(row, "event_time", None) if row is not None else None
         return event_time is not None and event_time <= request.audit_at
     return False

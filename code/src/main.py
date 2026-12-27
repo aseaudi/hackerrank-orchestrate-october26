@@ -128,12 +128,7 @@ def main(argv: list[str] | None = None) -> int:
         from .evaluation.benchmark import score_against_sample
         score_against_sample(results, args.dataset)
 
-    write_output_csv(args.output, results)
-    problems = validate_output_file(args.output, requests_path, index)
-    if problems:
-        log.error("output validation problems: %s", problems[:20])
-    else:
-        log.info("output.csv validated: %d rows", len(results))
+    ok = _write_validated_output(args.output, results, requests_path, index)
 
     ledger.to_jsonl(REPO_ROOT / "logs" / "usage_ledger.jsonl")
     summary = ledger.summary()
@@ -144,7 +139,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.usage_report:
         from .evaluation.reports import write_usage_report
         write_usage_report(args.usage_report, ledger, summary, elapsed, len(results))
-    return 0 if not problems else 1
+    return 0 if ok else 1
+
+
+def _write_validated_output(output_path: Path, results, requests_path: Path,
+                            index) -> bool:
+    """Write results to a temp path and promote it to the submission path only when
+    validation passes, so a contract-invalid file is never left at output.csv (code
+    review #20). On failure the temp file is removed and any previous output is left
+    untouched. Returns True when the output was promoted (validation passed)."""
+    tmp_output = output_path.with_name(output_path.name + ".tmp")
+    write_output_csv(tmp_output, results)
+    problems = validate_output_file(tmp_output, requests_path, index)
+    if problems:
+        log.error("output validation problems: %s", problems[:20])
+        tmp_output.unlink(missing_ok=True)
+        return False
+    tmp_output.replace(output_path)
+    log.info("output.csv validated: %d rows", len(results))
+    return True
 
 
 def _dry_run(index: EvidenceIndex, requests, args) -> int:

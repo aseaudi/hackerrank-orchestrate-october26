@@ -266,3 +266,31 @@ def test_cached_text_avoids_basename_collision(tmp_path, monkeypatch):
     assert readers._cached_text(f1, "pdftotext", ["-layout"]) == "CONTENT-1"
     # the second file must return its OWN text, not the first file's cached entry
     assert readers._cached_text(f2, "pdftotext", ["-layout"]) == "CONTENT-2"
+
+
+def test_cached_text_does_not_cache_failures(tmp_path, monkeypatch):
+    """A non-zero tool exit must not be cached as a valid extraction (code review
+    #20); a later run must retry the tool instead of replaying the failure."""
+    import subprocess as _sp
+
+    from src.ingestion import readers
+    monkeypatch.setattr(readers, "CACHE_DIR", tmp_path / "cache")
+    f = tmp_path / "doc.pdf"
+    f.write_bytes(b"AAAA")
+
+    def fail_run(cmd, **kw):
+        return _sp.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+
+    monkeypatch.setattr(readers.subprocess, "run", fail_run)
+    out = readers._cached_text(f, "pdftotext", ["-layout"])
+    assert "failed rc=1" in out
+    # nothing was cached, so the next call must actually re-run the tool
+    calls = []
+
+    def ok_run(cmd, **kw):
+        calls.append(1)
+        return _sp.CompletedProcess(cmd, 0, stdout="CONTENT", stderr="")
+
+    monkeypatch.setattr(readers.subprocess, "run", ok_run)
+    assert readers._cached_text(f, "pdftotext", ["-layout"]) == "CONTENT"
+    assert len(calls) == 1

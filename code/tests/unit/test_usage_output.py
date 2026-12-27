@@ -214,3 +214,43 @@ def test_validate_output_file_detects_incomplete_remediation_with_evidence(tmp_p
     out, req_csv = _write_out(tmp_path, "INCOMPLETE", steps)
     problems = validate_output_file(out, req_csv)
     assert any("must have empty" in p for p in problems)
+
+
+def _requests_csv(tmp_path, case_id="case_a"):
+    ds = tmp_path / "dataset"
+    ds.mkdir(exist_ok=True)
+    req_csv = ds / "deletion_requests.csv"
+    req_csv.write_text(f"case_id,email,audit_at\n{case_id},a@a.com,"
+                       f"2026-09-15T00:00:00Z\n")
+    return req_csv
+
+
+def test_write_validated_output_promotes_on_success(tmp_path):
+    """A contract-valid result is written to the submission path and no temp file
+    is left behind (code review #20)."""
+    from src.main import _write_validated_output
+    req_csv = _requests_csv(tmp_path)
+    out = tmp_path / "out.csv"
+    results = [CaseResult(case_id="case_a", deletion_status=DeletionStatus.NOT_APPLICABLE,
+                          steps=[])]
+    assert _write_validated_output(out, results, req_csv, None) is True
+    assert out.exists()
+    assert not (tmp_path / "out.csv.tmp").exists()
+    rows = list(csv.DictReader(open(out)))
+    assert rows[0]["case_id"] == "case_a"
+    assert rows[0]["deletion_status"] == "NOT_APPLICABLE"
+
+
+def test_write_validated_output_does_not_promote_on_failure(tmp_path):
+    """A contract-invalid result must not overwrite the submission path, and the
+    temp file must be cleaned up (code review #20)."""
+    from src.main import _write_validated_output
+    req_csv = _requests_csv(tmp_path)
+    out = tmp_path / "out.csv"
+    out.write_text("PREVIOUS-CONTENT\n")
+    # COMPLETE with no steps is invalid ("COMPLETE case has no steps")
+    results = [CaseResult(case_id="case_a", deletion_status=DeletionStatus.COMPLETE,
+                          steps=[])]
+    assert _write_validated_output(out, results, req_csv, None) is False
+    assert out.read_text() == "PREVIOUS-CONTENT\n"  # previous output untouched
+    assert not (tmp_path / "out.csv.tmp").exists()  # temp cleaned up
