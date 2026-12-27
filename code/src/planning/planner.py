@@ -130,14 +130,26 @@ class StepPlanner:
             violated = det_violation is not None
             violation = det_violation
             verify_op = det_verify
+            # Any evaluation that is unsatisfied without an actionable violation
+            # is a coverage gap: the required treatment cannot be proven from
+            # eligible evidence. This blocks COMPLETE for RETAIN records in a
+            # wrong/missing state, DATA_FLOW in PRESENT/BLOCKED state, and any
+            # other indeterminate policy outcome.
             coverage_gap = bool(
-                ev and ev.required_action == "RETAIN" and not ev.satisfied
+                ev and not ev.satisfied
                 and (ev.violation is None
-                     or ev.violation.remediation_op == "DELETE_RECORD"))
+                     or (ev.required_action == "RETAIN"
+                         and ev.violation.remediation_op == "DELETE_RECORD")))
             if coverage_gap:
-                concerns.append(f"{rid}: retained record state is not established or the record is missing")
-                # RETAIN is a preservation requirement. A bad state is a
-                # coverage concern, never permission to delete the record.
+                if ev.required_action == "RETAIN":
+                    concerns.append(
+                        f"{rid}: retained record state is not established or the record is missing")
+                else:
+                    concerns.append(
+                        f"{rid}: required treatment is not established by eligible evidence")
+                # A coverage gap is never permission to delete or otherwise
+                # remediate: RETAIN preservation and indeterminate flow/restore
+                # states block COMPLETE without authorizing a destructive action.
                 violation = None
                 violated = False
             if j is not None:
@@ -219,11 +231,11 @@ class StepPlanner:
         if llm_status not in ("COMPLETE", "INCOMPLETE"):
             llm_status = "INCOMPLETE"
         violations = [p for p in planned.values() if p.violated]
-        retained_gaps = [p for p in planned.values() if p.coverage_gap]
-        if violations or retained_gaps:
+        coverage_gaps = [p for p in planned.values() if p.coverage_gap]
+        if violations or coverage_gaps:
             status = "INCOMPLETE"
             if llm_status == "COMPLETE":
-                reason = "retained-record coverage gaps" if retained_gaps and not violations \
+                reason = "coverage gaps" if coverage_gaps and not violations \
                     else "evidenced violations"
                 discrepancies.append(f"LLM said COMPLETE but {reason} exist; forced INCOMPLETE")
         else:

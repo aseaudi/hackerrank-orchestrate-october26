@@ -351,3 +351,26 @@ def test_complete_never_emits_uncited_verifications():
     vers = [s for s in plan.steps if s.phase == Phase.VERIFICATION]
     assert [s.resource_id for s in vers] == ["account_001"]
     assert any("audit_record_1" in c for c in plan.coverage_concerns)
+
+
+def test_data_flow_present_state_blocks_complete():
+    """A DATA_FLOW in PRESENT state (connector config without an enabled field)
+    has required=DISABLE but no actionable violation. The planner must treat
+    this as a coverage gap and block COMPLETE, not emit VERIFY_RECORD_PRESENT
+    for a flow."""
+    # DATA_FLOW has no deletion rule; the engine uses LIFECYCLE_ACTIONS -> DISABLE
+    engine = PolicyEngine(RULES)
+    planner = StepPlanner(engine, FakeCitations())
+    tl = _timeline("data_flow_1", "integration_service", "DATA_FLOW",
+                   ResourceState.PRESENT)
+    evaluations = {"data_flow_1": engine.evaluate(
+        "data_flow_1", tl.system_id, tl.category, tl.state, tl.exposed_fields)}
+    # Verify the engine returns satisfied=False, violation=None for PRESENT flow
+    assert not evaluations["data_flow_1"].satisfied
+    assert evaluations["data_flow_1"].violation is None
+    plan = planner.plan(_req(), _identity(), _rec({"data_flow_1": tl}),
+                        evaluations, InvestigationJudgement(status="COMPLETE"))
+    assert plan.status == "INCOMPLETE"
+    assert not any(s.operation == "VERIFY_RECORD_PRESENT" for s in plan.steps)
+    assert not any(s.operation == "VERIFY_RESTORE_BLOCKED" for s in plan.steps)
+    assert any("required treatment" in c for c in plan.coverage_concerns)
