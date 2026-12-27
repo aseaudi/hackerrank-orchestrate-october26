@@ -48,7 +48,7 @@ Vision tools cost extra model calls: prefer search_evidence/read_evidence first 
 
 Respond with a single JSON object and nothing else. Keep every rationale string to one short sentence; do not narrate your reasoning outside the JSON.
 {"authorizes_deletion": true|false|null (null only if the request text is missing),
- "resource_judgements": [{"resource_id": "...", "system_id": "...", "category": "...", "state": "PRESENT|ABSENT|ANONYMIZED|REDACTED|ACTIVE|DISABLED|BLOCKED|UNKNOWN", "violated": true|false, "treatment": "DELETE|REDACT|ANONYMIZE|DISABLE|BLOCK (only when violated; empty otherwise)", "rationale": "..."}],
+ "resource_judgements": [{"resource_id": "...", "system_id": "...", "category": "...", "state": "PRESENT|ABSENT|ANONYMIZED|REDACTED|ACTIVE|DISABLED|BLOCKED|UNKNOWN", "violated": true|false, "treatment": "DELETE|REDACT|ANONYMIZE|DISABLE|BLOCK (only when violated; empty otherwise)", "evidence_id": "mention file_id when a document/screenshot supports a state", "rationale": "..."}],
  "status": "COMPLETE|INCOMPLETE",
  "status_rationale": "...",
  "coverage_concerns": ["..."],

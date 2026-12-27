@@ -11,6 +11,7 @@ Never cites evidence captured after audit_at.
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
@@ -49,37 +50,62 @@ class CitationResolver:
     def __init__(self, index: EvidenceIndex):
         self.index = index
         self._meta: dict[str, FileMeta] = {}
+        self._lock = threading.RLock()
         self._build()
 
     def _build(self) -> None:
-        for ef in self.index.evidence_files.values():
-            self._meta[ef.file_id] = FileMeta(
+        with self._lock:
+            for ef in self.index.evidence_files.values():
+                self._meta[ef.file_id] = FileMeta(
+                    file_id=ef.file_id, captured_at=ef.captured_at, origin=ef.origin,
+                    resource_tokens=set(), structured_resources=set(), systems=set(),
+                    has_structured=False)
+            for ob in self.index.observations:
+                self._accumulate(ob)
+
+    def _accumulate(self, ob) -> None:
+        meta = self._meta.get(ob.evidence_id)
+        if meta is None:
+            return
+        blob = ob.excerpt + " " + " ".join(str(v) for v in ob.fields.values())
+        tokens = set(m.group(0) for m in RES_TOKEN_RE.finditer(blob))
+        if ob.resource_id:
+            tokens.add(ob.resource_id)
+        meta.resource_tokens |= tokens
+        if ob.system:
+            meta.systems.add(ob.system)
+        if ob.kind != ObservationKind.MENTION:
+            meta.has_structured = True
+            if ob.resource_id:
+                meta.structured_resources.add(ob.resource_id)
+
+    def refresh(self, evidence_id: str) -> None:
+        """Re-accumulate one file's meta after vision observations are appended."""
+        with self._lock:
+            ef = self.index.evidence_files.get(evidence_id)
+            if ef is None:
+                return
+            self._meta[evidence_id] = FileMeta(
                 file_id=ef.file_id, captured_at=ef.captured_at, origin=ef.origin,
                 resource_tokens=set(), structured_resources=set(), systems=set(),
                 has_structured=False)
-        for ob in self.index.observations:
-            meta = self._meta.get(ob.evidence_id)
-            if meta is None:
-                continue
-            blob = ob.excerpt + " " + " ".join(str(v) for v in ob.fields.values())
-            tokens = set(m.group(0) for m in RES_TOKEN_RE.finditer(blob))
-            if ob.resource_id:
-                tokens.add(ob.resource_id)
-            meta.resource_tokens |= tokens
-            if ob.system:
-                meta.systems.add(ob.system)
-            if ob.kind != ObservationKind.MENTION:
-                meta.has_structured = True
-                if ob.resource_id:
-                    meta.structured_resources.add(ob.resource_id)
+            for ob in self.index.observations:
+                if ob.evidence_id == evidence_id:
+                    self._accumulate(ob)
 
     def systems_of(self, file_id: str) -> set[str]:
-        meta = self._meta.get(file_id)
-        return set(meta.systems) if meta else set()
+        with self._lock:
+            meta = self._meta.get(file_id)
+            return set(meta.systems) if meta else set()
 
     def resolve(self, resource_id: str, system_id: str,
                 audit_at: datetime, allow_mentions: bool = False) -> tuple[Optional[str], str]:
         """Return (evidence_id, how). evidence_id may be None when nothing proves state."""
+        with self._lock:
+            return self._resolve(resource_id, system_id, audit_at, allow_mentions)
+
+    def _resolve(self, resource_id: str, system_id: str,
+                 audit_at: datetime, allow_mentions: bool) -> tuple[Optional[str], str]:
         observed: list[tuple[datetime, int, str]] = []
         for meta in self._meta.values():
             if meta.captured_at is None or meta.captured_at > audit_at:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import re
+import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -50,6 +51,7 @@ class EvidenceIndex:
         self._obs_by_resource: dict[str, set[int]] = defaultdict(set)
         self._act_by_resource: dict[str, list[ActivityRow]] = defaultdict(list)
         self._act_by_key: dict[str, list[ActivityRow]] = defaultdict(list)
+        self._lock = threading.RLock()
         self._built = False
 
     # ------------------------------------------------------------------ build
@@ -134,6 +136,31 @@ class EvidenceIndex:
         if isinstance(h, str) and len(h) >= 16:
             keys.add(("hs", h.lower()))
         return keys
+
+    def add_observations(self, obs: list[Observation]) -> int:
+        """Append observations after build (used for on-demand vision extraction).
+
+        Deduplicates by (evidence_id, extractor, excerpt) so repeated vision
+        extraction of the same file across concurrent cases does not accumulate
+        duplicate facts. Returns the number of observations added.
+        """
+        added = 0
+        with self._lock:
+            seen = {(o.evidence_id, o.extractor, o.excerpt) for o in self.observations}
+            base = len(self.observations)
+            for ob in obs:
+                key = (ob.evidence_id, ob.extractor, ob.excerpt)
+                if key in seen:
+                    continue
+                seen.add(key)
+                pos = base + added
+                self.observations.append(ob)
+                added += 1
+                for k in self._observation_keys(ob):
+                    self._obs_by_key[k].add(pos)
+                if ob.resource_id:
+                    self._obs_by_resource[ob.resource_id].add(pos)
+        return added
 
     # ------------------------------------------------------------------ queries
 

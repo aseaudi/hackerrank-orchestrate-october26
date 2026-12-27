@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -13,11 +14,14 @@ from pydantic import BaseModel, Field
 from ..ingestion.index import EvidenceIndex
 from ..ingestion.readers import pdf_to_images, vision_extract_text
 from ..llm.client import LLMClient
-from ..models import (DeletionRequest, DeletionRule, ObservationKind, ResolvedIdentity,
-                      ResourceState)
+from ..models import (DeletionRequest, DeletionRule, Extractor, Observation,
+                      ObservationKind, ResolvedIdentity, ResourceState)
+from ..planning.citations import CitationResolver
 from ..policies.engine import Evaluation, PolicyEngine
 from ..temporal.reconstructor import ReconstructedCase, ResourceTimeline
 from .prompts import INVESTIGATOR_SYSTEM, INVESTIGATOR_USER
+
+log = logging.getLogger("ghost.investigator")
 
 MAX_TOOL_ROUNDS = 3
 MAX_MENTION_LINES = 8
@@ -153,10 +157,12 @@ def build_dossier(req: DeletionRequest, identity: ResolvedIdentity,
 # --------------------------------------------------------------------- agent
 
 class InvestigatorAgent:
-    def __init__(self, client: LLMClient, index: EvidenceIndex, engine: PolicyEngine):
+    def __init__(self, client: LLMClient, index: EvidenceIndex, engine: PolicyEngine,
+                 citations: Optional[CitationResolver] = None):
         self.client = client
         self.index = index
         self.engine = engine
+        self.citations = citations
 
     def investigate(self, req: DeletionRequest, identity: ResolvedIdentity,
                     rec: ReconstructedCase, evaluations: dict[str, Evaluation],
@@ -269,13 +275,50 @@ class InvestigatorAgent:
             if not images:
                 return "(pdf page rendering failed; pdftoppm unavailable or PDF unreadable)"
             page_texts = []
+            errors = []
             for i, img in enumerate(images, 1):
-                text = vision_extract_text(img, self.client, cfg, case_id=case_id,
-                                           node="investigate", agent="investigator")
+                try:
+                    text = vision_extract_text(img, self.client, cfg, case_id=case_id,
+                                               node="investigate", agent="investigator")
+                except Exception as exc:
+                    log.warning("%s: vision extraction failed for %s page %d: %s",
+                                case_id, file_id, i, exc)
+                    errors.append(f"page {i}: {type(exc).__name__}: {exc}")
+                    continue
                 if text:
                     page_texts.append(f"[page {i}]\n{text[:VISION_PAGE_MAX_CHARS]}")
-            body = "\n\n".join(page_texts) if page_texts else "(vision extraction failed for all pages)"
+            body = "\n\n".join(page_texts)
+            self._index_vision_text(ef, body)
+            if errors:
+                body += "\n(vision extraction errors: " + "; ".join(errors) + ")"
+            if not body.strip():
+                return "(vision extraction failed for all pages)"
             return body[:VISION_TOOL_MAX_CHARS]
-        text = vision_extract_text(path, self.client, cfg, case_id=case_id,
-                                   node="investigate", agent="investigator")
-        return (text or "(vision extraction failed)")[:VISION_TOOL_MAX_CHARS]
+        try:
+            text = vision_extract_text(path, self.client, cfg, case_id=case_id,
+                                       node="investigate", agent="investigator")
+        except Exception as exc:
+            log.warning("%s: vision extraction failed for %s: %s", case_id, file_id, exc)
+            return (f"(vision extraction failed for {file_id}: "
+                    f"{type(exc).__name__}: {exc})")[:VISION_TOOL_MAX_CHARS]
+        if not text or not text.strip():
+            return "(vision extraction failed: empty response)"
+        self._index_vision_text(ef, text)
+        return text[:VISION_TOOL_MAX_CHARS]
+
+    def _index_vision_text(self, ef, text: str) -> None:
+        """Ground vision-extracted text as an eligible MENTION observation.
+
+        Adds resource/identifier tokens to the global EvidenceIndex (and citation
+        metadata) so deterministic discovery, mention-upgrade, and citation
+        resolution can use vision proof, not just the LLM dossier.
+        """
+        excerpt = re.sub(r"\n{2,}", "\n", text)[:20000]
+        if not excerpt.strip() or ef.captured_at is None:
+            return
+        added = self.index.add_observations([Observation(
+            evidence_id=ef.file_id, source_path=ef.file_path, origin=ef.origin,
+            captured_at=ef.captured_at, kind=ObservationKind.MENTION,
+            extractor=Extractor.VISION, excerpt=excerpt, confidence=0.85)])
+        if added and self.citations is not None:
+            self.citations.refresh(ef.file_id)

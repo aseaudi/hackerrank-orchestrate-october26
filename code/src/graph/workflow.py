@@ -51,9 +51,9 @@ class WorkflowDeps:
         self.citations = CitationResolver(index)
         self.planner = StepPlanner(self.engine, self.citations)
         self.reconstructor = TemporalReconstructor(index)
-        self.investigator = InvestigatorAgent(client, index, self.engine)
-        # resolve() is read-only, so one resolver is safely shared across
-        # batch worker threads; building it per case re-indexed every row.
+        self.investigator = InvestigatorAgent(client, index, self.engine, self.citations)
+        # resolve()/refresh() are lock-guarded, so one resolver is safely shared
+        # across batch worker threads; building it per case re-indexed every row.
         self.identity_resolver = IdentityResolver(index)
 
 
@@ -167,6 +167,21 @@ def build_graph(deps: WorkflowDeps):
             # a LINK activity); never trust an LLM-only ID.
             rec = state["rec"]
             evaluations = dict(state["evaluations"])
+            if any(t.startswith(("extract_pdf_vision(", "extract_image_vision("))
+                   for t in tool_log):
+                # Vision extraction adds grounded MENTION observations to the
+                # shared index; rebuild the case's cluster so newly surfaced
+                # resource tokens and mention evidence reach the planner.
+                rec = deps.reconstructor.discover_cluster(state["identity"], req.audit_at)
+                evaluations = {
+                    rid: deps.engine.evaluate(
+                        rid, tl.system_id, tl.category, tl.state, tl.exposed_fields,
+                        fields=(tl.latest_observation.fields if tl.latest_observation else {}),
+                        audit_at=req.audit_at, policy_intent=tl.policy_intent)
+                    for rid, tl in rec.timelines.items()
+                }
+                update["rec"] = rec
+                update["evaluations"] = evaluations
             added = []
             new_timelines = dict(rec.timelines)
             for resource_judgement in judgement.resource_judgements:

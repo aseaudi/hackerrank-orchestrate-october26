@@ -32,6 +32,7 @@ class Extractor(str, Enum):
     TXT = "txt"
     PDF = "pdf"
     OCR = "ocr"
+    VISION = "vision"
     ACTIVITY = "activity"
     AUDIT_LOG = "audit_log"
     LLM = "llm"

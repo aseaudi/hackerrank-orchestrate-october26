@@ -592,8 +592,8 @@ def vision_extract_text(image_path: Path, llm_client, llm_config, *,
                         max_chars: int = 20000) -> Optional[str]:
     """Extract text from one image via the vision model; disk-cached per image+prompt.
 
-    Returns None when the vision model is not configured or extraction fails; callers
-    decide how to surface that (agent tools report it back to the LLM).
+    Returns None when the vision model is not configured; raises on extraction failure
+    so callers can surface a diagnostic (the LLM tool reports it back to the model).
     """
     if not llm_config or not llm_config.vision_model:
         return None
@@ -606,15 +606,12 @@ def vision_extract_text(image_path: Path, llm_client, llm_config, *,
         cached = cache_file.read_text(encoding="utf-8", errors="replace")
         if cached.strip():
             return cached[:max_chars]
-    try:
-        response = llm_client.vision(
-            case_id=case_id, node=node, agent=agent,
-            model=llm_config.vision_model,
-            image_base64=image_to_base64(image_path),
-            prompt=prompt, max_tokens=4096)
-        text = response.content or ""
-    except Exception:
-        return None
+    response = llm_client.vision(
+        case_id=case_id, node=node, agent=agent,
+        model=llm_config.vision_model,
+        image_base64=image_to_base64(image_path),
+        prompt=prompt, max_tokens=4096)
+    text = response.content or ""
     if text.strip():
         cache_file.write_text(text, encoding="utf-8")
     return text[:max_chars]

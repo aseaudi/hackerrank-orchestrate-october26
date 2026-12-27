@@ -165,6 +165,10 @@ class LLMClient:
         url = _chat_endpoint(cfg.base_url)
         
         # OpenAI-compatible vision message format
+        # Detect MIME from base64 header (PNG: iVBOR, JPEG: /9j/).
+        mime = "image/png"
+        if image_base64.startswith("/9j/"):
+            mime = "image/jpeg"
         messages = [
             {
                 "role": "user",
@@ -172,7 +176,7 @@ class LLMClient:
                     {"type": "text", "text": prompt},
                     {
                         "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{image_base64}"}
+                        "image_url": {"url": f"data:{mime};base64,{image_base64}"}
                     }
                 ]
             }
