@@ -149,8 +149,9 @@ def test_graph_unresolved_identity_classification_failure_checks_applicability(
 
 def test_graph_unresolved_identity_deletion_request_fails_loudly(deps, index, mock_llm):
     """Same path, but a real deletion request with no resolvable subject: fail for
-    manual review; never fabricate NOT_APPLICABLE or steps. The placeholder row
-    carries no error, so resume keeps it instead of re-running every time."""
+    manual review; never fabricate NOT_APPLICABLE or steps. The placeholder row is
+    contract-invalid (INCOMPLETE with no steps), so it always carries an error and
+    is flagged for retry/review instead of passing silently as a determination."""
     mock_llm.raise_on = {"classify_request"}
     # default mock investigator confirms authorizes_deletion=True
     req = _unresolvable_request("case_unres_del",
@@ -159,7 +160,7 @@ def test_graph_unresolved_identity_deletion_request_fails_loudly(deps, index, mo
     result, diags = run_case(graph, deps, req)
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
-    assert result.error is None
+    assert result.error  # contract-invalid placeholder is flagged, not silent
     reasons = diags.get("failure_reasons", [])
     assert any("classification_failed" in e for e in reasons)
     assert any("identity_unresolved" in e for e in reasons)
@@ -168,7 +169,8 @@ def test_graph_unresolved_identity_deletion_request_fails_loudly(deps, index, mo
 
 def test_graph_reconstruction_failure_fails_loudly(deps, index, mock_llm):
     """A reconstructor exception must not crash the case: it is recorded and
-    routed to explicit failure with manual review."""
+    routed to explicit failure with manual review. The placeholder row is
+    contract-invalid, so it always carries an error flag."""
     def boom(*a, **kw):
         raise RuntimeError("simulated reconstructor failure")
 
@@ -179,7 +181,7 @@ def test_graph_reconstruction_failure_fails_loudly(deps, index, mock_llm):
     result, diags = run_case(graph, deps, req)
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.steps == []
-    assert result.error is None
+    assert result.error  # contract-invalid placeholder is flagged, not silent
     assert any("evidence_reconstruction_failed" in e
                for e in diags.get("failure_reasons", []))
     assert diags.get("manual_review") is True
@@ -381,10 +383,9 @@ def test_graph_fail_case_unknown_applicability_emits_flagged_placeholder(deps, i
 
 def test_graph_transient_failures_with_unresolved_identity_are_retried(deps, index, mock_llm):
     """Classification failed + identity unresolved + investigation failed: the
-    identity_unresolved error alone would mark the row permanent, but
-    applicability is unknown only because of the transient LLM failures and a
-    re-run could still settle it (e.g. NOT_APPLICABLE for a non-deletion
-    request). The placeholder must keep error so resume retries it."""
+    placeholder row is contract-invalid (INCOMPLETE with no steps), so it always
+    carries an error and resume retries it. A re-run could still settle
+    applicability (e.g. NOT_APPLICABLE for a non-deletion request)."""
     mock_llm.raise_on = {"classify_request", "investigate"}
     req = _unresolvable_request("case_transient_unres",
                                 "Please delete my account and all my personal data.")
@@ -454,10 +455,11 @@ def test_batch_runner_nonfatal_error_not_retried_on_resume(deps, index, mock_llm
     runner2.close()
 
 
-def test_batch_runner_deterministic_failure_not_retried_on_resume(deps, index, mock_llm, tmp_path):
-    """A case that deterministically cannot produce a valid row is persisted with
-    error=None (flagged for manual review in diagnostics), so resume keeps it
-    instead of re-running and re-billing LLM calls on every resume."""
+def test_batch_runner_deterministic_failure_retried_on_resume(deps, index, mock_llm, tmp_path):
+    """A case that deterministically cannot produce a valid row emits a
+    contract-invalid placeholder (INCOMPLETE with no steps). It is persisted with
+    an error flag so resume re-runs it instead of treating the invalid row as a
+    complete determination."""
     results_file = tmp_path / "results.jsonl"
     diag_file = tmp_path / "d.jsonl"
 
@@ -470,18 +472,17 @@ def test_batch_runner_deterministic_failure_not_retried_on_resume(deps, index, m
     runner = BatchRunner(deps, mock_llm.ledger, diagnostics_path=diag_file,
                          results_path=results_file)
     results = runner.run(reqs, workers=1, resume=False)
-    assert results[0].error is None
+    assert results[0].error  # contract-invalid placeholder is flagged
     assert results[0].steps == []
-    calls_after_first = len(mock_llm.calls)
     runner.close()
 
     runner2 = BatchRunner(deps, mock_llm.ledger, diagnostics_path=diag_file,
                           results_path=results_file)
     results2 = runner2.run(reqs, workers=1, resume=True)
     assert {r.case_id for r in results2} == {"case_05"}
-    # resumed from the persisted row: zero additional LLM calls
-    assert len(mock_llm.calls) == calls_after_first
-    assert len(results_file.read_text().splitlines()) == 1
+    # the flagged case was re-run, so a second result row was appended
+    assert len(results_file.read_text().splitlines()) == 2
+    assert results2[0].error
     runner2.close()
 
 

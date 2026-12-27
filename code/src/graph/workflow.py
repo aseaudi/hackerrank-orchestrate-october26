@@ -468,25 +468,14 @@ def build_graph(deps: WorkflowDeps):
         diagnostics["failure_reasons"] = errors
 
         # Resume recovers from a transient LLM failure (provider outage, rate
-        # limit), so those keep `error` and are re-run. It cannot fix a genuinely
-        # deterministic defect - an unresolved subject or a failed reconstruction
-        # - so those stay error-free rather than being re-billed on every resume.
-        # A deterministic defect only makes the row permanent when the unknown
-        # applicability is not itself a transient failure: if the classifier or
-        # investigator also failed, a re-run could still settle applicability
-        # (e.g. NOT_APPLICABLE), so the row keeps `error`. Any other placeholder,
-        # including a validation defect the repair pass already exhausted, is
-        # flagged so it surfaces for review or retry.
+        # limit), so those keep `error` and are re-run. The deterministic
+        # fallback row below is contract-valid, so it can be error-free; the
+        # placeholder row is not, so it always carries an error (see below).
         transient = any(
             "classification_failed" in e or "investigation_failed" in e
             for e in errors
         )
         authorizes_known = state.get("authorizes_deletion") is not None
-        deterministic = any(
-            "identity_unresolved" in e or "evidence_reconstruction_failed" in e
-            for e in errors
-        ) and (not transient or authorizes_known)
-        error = None if deterministic else "; ".join(errors)
 
         # A deletion row is only grounded when the request is known to authorize
         # deletion; with applicability unknown the placeholder is the honest row.
@@ -503,8 +492,12 @@ def build_graph(deps: WorkflowDeps):
             return {"result": fallback, "diagnostics": diagnostics}  # type: ignore[typeddict-item]
         log.error("%s: unable to produce a grounded output row; manual review required",
                   req.case_id)
+        # The placeholder row is contract-invalid: an INCOMPLETE row must carry
+        # findings/remediation/verification, but none can be grounded here. It
+        # must therefore always carry a non-None error so resume retries it and
+        # it is never mistaken for a complete, valid row.
         result = CaseResult(case_id=req.case_id, deletion_status=DeletionStatus.INCOMPLETE,
-                            steps=[], error=error)
+                            steps=[], error="; ".join(errors))
         return {"result": result, "diagnostics": diagnostics}  # type: ignore[typeddict-item]
 
     g = StateGraph(CaseGraphState)
