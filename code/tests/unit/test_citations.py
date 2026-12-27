@@ -122,3 +122,25 @@ def test_reference_token_in_another_record_is_not_state_citation():
     r = _resolver(files, obs)
     fid, how = r.resolve("account_001", "account_service", AUDIT)
     assert fid is None and how == "none"
+
+
+def test_tie_break_prefers_structured_observation():
+    """On equal capture times a structured observation must win over a mere text
+    mention (code review #8). The sort inverts the structured flag via -x[1], so
+    the structured entry (flag 0 -> 0) sorts after the mention (flag 1 -> -1) and
+    observed[-1] selects it. A plain tuple sort would pick the weaker mention."""
+    files = [
+        _file("evidence_01", "2026-09-10T00:00:00+00:00", "service_resource_export"),
+        _file("evidence_02", "2026-09-10T00:00:00+00:00", "support_platform"),
+    ]
+    captured = datetime(2026, 9, 10, tzinfo=timezone.utc)
+    obs = [
+        # structured observation that establishes the account_001 state
+        _obs("evidence_01", captured, rid="account_001", system="account_service"),
+        # identical capture time, but only a text mention of account_001
+        _obs("evidence_02", captured, kind=ObservationKind.MENTION, rid="account_001",
+             excerpt="account_001 appears in this support note"),
+    ]
+    r = _resolver(files, obs)
+    fid, how = r.resolve("account_001", "account_service", AUDIT, allow_mentions=True)
+    assert fid == "evidence_01" and how == "observed"
