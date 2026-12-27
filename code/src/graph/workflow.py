@@ -300,19 +300,38 @@ def build_graph(deps: WorkflowDeps):
         else:
             state_status = state.get("status", "INCOMPLETE")
 
-        # An uncited finding cannot be submitted. Drop that resource's steps and
-        # preserve the reason as a coverage concern for manual review.
+        # An uncited finding cannot be submitted. First attempt to re-resolve a
+        # valid citation for the finding; if that fails, drop ONLY the finding
+        # step (keeping the resource's remediation and verification, which are
+        # future work with empty evidence_id) so the remediation plan for an
+        # evidenced violation is not silently omitted from the row.
         bad_finding_resources = set()
         for error in validation_errors:
             match = re.search(r"finding ([^ ]+)", error)
             if match and ("lacks evidence" in error or "invalid/late evidence" in error):
                 bad_finding_resources.add(match.group(1))
+        uncited_finding_resources = set()
         if bad_finding_resources:
-            steps = [s for s in steps if s.resource_id not in bad_finding_resources]
-            diagnostics.setdefault("coverage_concerns", []).extend(
-                f"{rid}: uncited finding dropped; manual review required"
-                for rid in sorted(bad_finding_resources))
-            diagnostics["manual_review"] = True
+            for s in steps:
+                if s.phase == Phase.FINDING and s.resource_id in bad_finding_resources:
+                    new_ev, _how = deps.citations.resolve(
+                        s.resource_id, s.system_id, req.audit_at)
+                    if new_ev and _evidence_ok(new_ev, req, deps.index):
+                        s.evidence_id = new_ev
+                    else:
+                        uncited_finding_resources.add(s.resource_id)
+            # Drop only the FINDING steps that could not be re-cited; keep the
+            # resource's remediation and verification steps so the remediation
+            # plan for an evidenced violation is preserved for review.
+            steps = [s for s in steps
+                     if not (s.phase == Phase.FINDING and
+                             s.resource_id in uncited_finding_resources)]
+            if uncited_finding_resources:
+                diagnostics.setdefault("coverage_concerns", []).extend(
+                    f"{rid}: uncited finding dropped; remediation retained; "
+                    f"manual review required"
+                    for rid in sorted(uncited_finding_resources))
+                diagnostics["manual_review"] = True
 
         # A COMPLETE verification must be evidence-backed. Drop the steps of any
         # resource whose citation the validator rejected; the remaining cited
@@ -341,7 +360,7 @@ def build_graph(deps: WorkflowDeps):
                 not any(s.phase == Phase.FINDING for s in steps) and \
                 not any(p.violated for p in plan.resources) and \
                 not any(p.coverage_gap for p in plan.resources):
-            excluded = bad_finding_resources | bad_verification_resources
+            excluded = uncited_finding_resources | bad_verification_resources
             citable = []
             for p in plan.resources:
                 if p.resource_id in excluded or p.violated or p.coverage_gap or \

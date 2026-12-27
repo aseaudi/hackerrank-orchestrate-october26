@@ -311,12 +311,11 @@ def test_graph_repair_restates_findingless_incomplete_as_complete(deps, index, m
     assert diags.get("manual_review") is True
 
 
-def test_graph_repair_blocks_restate_complete_over_uncited_violation(deps, index, mock_llm):
-    """Dropping an uncited finding can remove the only finding, but the planner
-    still detected a violation. Restating as COMPLETE would hide a violation the
-    agent itself found - the error class the problem statement penalises most -
-    so the restatement must not fire while any resource is violated. The case
-    fails for manual review instead of emitting a false COMPLETE."""
+def test_graph_repair_recites_uncited_finding_and_preserves_remediation(deps, index, mock_llm):
+    """An uncited finding is re-resolved when eligible evidence exists: the
+    finding is re-cited and the INCOMPLETE case keeps its finding + remediation
+    plan instead of dropping the whole resource. The violated resource still
+    blocks any restatement to COMPLETE."""
     req = [r for r in index.load_requests("sample_deletion_requests.csv")
            if r.case_id == "case_05"][0]
     valid_ev = _earliest_eligible_evidence(index, req)
@@ -349,11 +348,82 @@ def test_graph_repair_blocks_restate_complete_over_uncited_violation(deps, index
     deps.planner.plan = stub
     graph = build_graph(deps)
     result, diags = run_case(graph, deps, req)
-    # the violated account_005 blocks the restatement: no false COMPLETE, and
-    # the dropped violation is surfaced for manual review rather than hidden
+    # the finding was re-cited, so the case keeps its finding + remediation plan
     assert result.deletion_status == DeletionStatus.INCOMPLETE
-    assert result.steps == []
-    assert result.error  # validation defect is flagged, not a silent placeholder
+    assert any(s.phase == Phase.FINDING and s.resource_id == "account_005"
+               and s.evidence_id for s in result.steps)
+    assert any(s.phase == Phase.REMEDIATION and s.resource_id == "account_005"
+               for s in result.steps)
+    # the violated account_005 blocks any restatement to COMPLETE
+    assert result.deletion_status != DeletionStatus.COMPLETE
+    assert result.error is None  # re-cited finding makes the row contract-valid
+
+
+def test_graph_repair_drops_uncited_finding_but_keeps_remediation(deps, index, mock_llm):
+    """When a finding's citation cannot be re-resolved, repair drops ONLY that
+    FINDING step and keeps the resource's remediation and verification, so the
+    remediation plan for an evidenced violation is not silently omitted. A
+    second resource whose finding can be re-cited keeps the INCOMPLETE row
+    contract-valid (it still carries a grounded finding)."""
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    valid_ev = _earliest_eligible_evidence(index, req)
+
+    def stub(*a, **kw):
+        return Plan(status="INCOMPLETE", steps=[
+            Step(step_no=1, phase=Phase.FINDING, system_id="identity_service",
+                 resource_id="account_005", operation="REPORT_REMAINING_RECORD",
+                 state="PRESENT", evidence_id=""),
+            Step(step_no=2, phase=Phase.FINDING, system_id="identity_service",
+                 resource_id="account_006", operation="REPORT_REMAINING_RECORD",
+                 state="PRESENT", evidence_id=""),
+            Step(step_no=3, phase=Phase.REMEDIATION, system_id="identity_service",
+                 resource_id="account_005", operation="DELETE_RECORD",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=4, phase=Phase.REMEDIATION, system_id="identity_service",
+                 resource_id="account_006", operation="DELETE_RECORD",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=5, phase=Phase.VERIFICATION, system_id="identity_service",
+                 resource_id="account_005", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=6, phase=Phase.VERIFICATION, system_id="identity_service",
+                 resource_id="account_006", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+        ], resources=[
+            PlannedResource(resource_id="account_005", system_id="identity_service",
+                            category="ACCOUNT", state=ResourceState.PRESENT,
+                            violated=True, verify_op="VERIFY_RECORD_ABSENT",
+                            evidence_id=""),
+            PlannedResource(resource_id="account_006", system_id="identity_service",
+                            category="ACCOUNT", state=ResourceState.PRESENT,
+                            violated=True, verify_op="VERIFY_RECORD_ABSENT",
+                            evidence_id=""),
+        ])
+
+    deps.planner.plan = stub
+
+    def fake_resolve(resource_id, system_id, audit_at):
+        # account_005 has no eligible evidence to re-cite; account_006 does.
+        if resource_id == "account_005":
+            return (None, "")
+        return (valid_ev, "structured")
+
+    deps.citations.resolve = fake_resolve
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    # account_005's uncited finding is dropped, but its remediation and
+    # verification survive so the remediation plan is not silently omitted
+    assert not any(s.phase == Phase.FINDING and s.resource_id == "account_005"
+                   for s in result.steps)
+    assert any(s.phase == Phase.REMEDIATION and s.resource_id == "account_005"
+               for s in result.steps)
+    assert any(s.phase == Phase.VERIFICATION and s.resource_id == "account_005"
+               for s in result.steps)
+    # account_006's finding is re-cited, keeping the INCOMPLETE row valid
+    assert any(s.phase == Phase.FINDING and s.resource_id == "account_006"
+               and s.evidence_id for s in result.steps)
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.error is None
     assert diags.get("manual_review") is True
     assert any("account_005" in c for c in diags.get("coverage_concerns", []))
 
