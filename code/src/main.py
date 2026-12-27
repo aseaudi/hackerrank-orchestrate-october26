@@ -129,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
         score_against_sample(results, args.dataset)
 
     write_output_csv(args.output, results)
-    problems = validate_output_file(args.output, requests_path)
+    problems = validate_output_file(args.output, requests_path, index)
     if problems:
         log.error("output validation problems: %s", problems[:20])
     else:

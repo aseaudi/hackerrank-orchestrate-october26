@@ -4,8 +4,10 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from ..ingestion.index import EvidenceIndex
+from ..ingestion.readers import parse_ts
 from ..models import (DeletionStatus, Phase, Step,
                       FINDING_OPERATIONS, REMEDIATION_OPERATIONS, VERIFICATION_OPERATIONS,
                       PHASE_ORDER, FINDING_OP_ORDER, REMEDIATION_OP_ORDER,
@@ -59,18 +61,20 @@ def validate_steps(status: str, steps: list, request, index: EvidenceIndex) -> l
         Phase.VERIFICATION: VERIFICATION_OP_ORDER,
     }
     for phase, order in phase_orders.items():
-        previous = -1
+        previous = None
         for s in (step for step in steps if step.phase == phase):
-            current = order[s.operation]
-            if current < previous:
+            # Ordering rule (problem_statement.md): within a phase, steps follow
+            # the operation order, then system_id and resource_id ascending.
+            key = (order[s.operation], s.system_id, s.resource_id)
+            if previous is not None and key < previous:
                 problems.append(f"{phase.value} operation order violated at {s.operation}")
                 break
-            previous = current
+            previous = key
     for s in steps:
         if s.phase == Phase.FINDING:
             if not s.evidence_id:
                 problems.append(f"finding {s.resource_id} lacks evidence_id")
-            elif not _evidence_ok(s.evidence_id, request, index):
+            elif index is not None and not _evidence_ok(s.evidence_id, request, index):
                 problems.append(f"finding {s.resource_id} cites invalid/late evidence "
                                 f"{s.evidence_id}")
         elif status == DeletionStatus.INCOMPLETE.value:
@@ -80,7 +84,7 @@ def validate_steps(status: str, steps: list, request, index: EvidenceIndex) -> l
         elif status == DeletionStatus.COMPLETE.value:
             if not s.evidence_id:
                 problems.append(f"COMPLETE verification {s.resource_id} lacks evidence_id")
-            elif not _evidence_ok(s.evidence_id, request, index):
+            elif index is not None and not _evidence_ok(s.evidence_id, request, index):
                 problems.append(f"COMPLETE verification {s.resource_id} cites invalid/late "
                                 f"evidence {s.evidence_id}")
     return problems
@@ -104,13 +108,67 @@ def _evidence_ok(evidence_id: str, request, index: EvidenceIndex) -> bool:
     return False
 
 
-def validate_output_file(path: Path, requests_path: Path) -> list:
-    """Full-file contract validation."""
+_PHASE_OPERATIONS = {
+    Phase.FINDING: frozenset(FINDING_OPERATIONS),
+    Phase.REMEDIATION: frozenset(REMEDIATION_OPERATIONS),
+    Phase.VERIFICATION: frozenset(VERIFICATION_OPERATIONS),
+}
+
+
+def _load_request_rows(requests_path: Path) -> list:
+    """Read the requests CSV once. Returns [] when the file is unreadable so the
+    row-count / case_id-set checks below still report the mismatch."""
+    try:
+        with open(requests_path, encoding="utf-8", newline="") as fh:
+            return list(csv.DictReader(fh))
+    except OSError:
+        return []
+
+
+def _reconstruct_steps(steps_json: list, cid: str):
+    """Rebuild Step objects from parsed steps_json so the full per-case contract
+    (validate_steps) can run. Returns (steps, problems); problems short-circuit
+    the row. Validates required fields, phase, operation/state, and that the
+    operation belongs to the step's phase."""
+    steps: list = []
+    problems: list = []
+    for i, s in enumerate(steps_json, start=1):
+        if not isinstance(s, dict):
+            problems.append(f"{cid}: step {i} not an object")
+            continue
+        missing = {"step_no", "phase", "system_id", "resource_id", "operation",
+                   "state", "evidence_id"} - set(s.keys())
+        if missing:
+            problems.append(f"{cid}: step {i} missing fields {sorted(missing)}")
+            continue
+        try:
+            step = Step(**s)
+        except Exception as exc:  # invalid phase / operation / state value
+            problems.append(f"{cid}: step {i} invalid: {exc}")
+            continue
+        allowed = _PHASE_OPERATIONS.get(step.phase)
+        if allowed is not None and step.operation not in allowed:
+            problems.append(f"{cid}: step {i} operation {step.operation} is not a "
+                            f"{step.phase.value} operation")
+            continue
+        steps.append(step)
+    return steps, problems
+
+
+def validate_output_file(path: Path, requests_path: Path,
+                         index: EvidenceIndex | None = None) -> list:
+    """Full-file contract validation.
+
+    Each row is reconstructed into Step objects and run through validate_steps so
+    the per-case contract (phase values, INCOMPLETE findings/remediation/verification
+    shape, evidence-id rules, phase/operation/system_id/resource_id ordering, and —
+    when an index is supplied — audit_at evidence eligibility) is enforced, not just
+    the file-level shape checks below."""
     problems: list = []
     with open(path, encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
-    expected_ids = [r["case_id"] for r in
-                    csv.DictReader(open(requests_path, encoding="utf-8"))]
+    request_rows = _load_request_rows(requests_path)
+    expected_ids = [r["case_id"] for r in request_rows if r.get("case_id")]
     if len(rows) != len(expected_ids):
         problems.append(f"row count {len(rows)} != {len(expected_ids)}")
     ids = [r["case_id"] for r in rows]
@@ -120,6 +178,10 @@ def validate_output_file(path: Path, requests_path: Path) -> list:
         problems.append("duplicate case_ids")
     if set(ids) != set(expected_ids):
         problems.append("case_id set mismatch with deletion_requests.csv")
+
+    requests_by_id = {r["case_id"]: SimpleNamespace(case_id=r["case_id"],
+                                                    audit_at=parse_ts(r.get("audit_at")))
+                      for r in request_rows if r.get("case_id")}
     for r in rows:
         cid = r["case_id"]
         status = r["deletion_status"]
@@ -127,33 +189,18 @@ def validate_output_file(path: Path, requests_path: Path) -> list:
             problems.append(f"{cid}: invalid status {status}")
             continue
         try:
-            steps = json.loads(r["steps_json"])
+            steps_json = json.loads(r["steps_json"])
         except json.JSONDecodeError as exc:
             problems.append(f"{cid}: steps_json invalid JSON: {exc}")
             continue
-        if not isinstance(steps, list):
+        if not isinstance(steps_json, list):
             problems.append(f"{cid}: steps_json is not an array")
             continue
-        if status == "NOT_APPLICABLE" and steps:
-            problems.append(f"{cid}: NOT_APPLICABLE with non-empty steps")
-        if status == "COMPLETE" and any(isinstance(s, dict) and
-                                        s.get("phase") != "VERIFICATION" for s in steps):
-            problems.append(f"{cid}: COMPLETE case contains non-VERIFICATION steps")
-        for i, s in enumerate(steps, start=1):
-            if not isinstance(s, dict):
-                problems.append(f"{cid}: step {i} not an object")
-                continue
-            missing = {"step_no", "phase", "system_id", "resource_id", "operation",
-                       "state", "evidence_id"} - set(s.keys())
-            if missing:
-                problems.append(f"{cid}: step {i} missing fields {missing}")
-                continue
-            if s["step_no"] != i:
-                problems.append(f"{cid}: step_no {s['step_no']} != {i}")
-            op = s["operation"]
-            valid = (op in FINDING_OPERATIONS and s["state"] == FINDING_OPERATIONS[op]) or \
-                    (op in REMEDIATION_OPERATIONS and s["state"] == REMEDIATION_OPERATIONS[op]) or \
-                    (op in VERIFICATION_OPERATIONS and s["state"] == VERIFICATION_OPERATIONS[op])
-            if not valid:
-                problems.append(f"{cid}: step {i} invalid operation/state {op}/{s['state']}")
+        steps, step_problems = _reconstruct_steps(steps_json, cid)
+        problems.extend(step_problems)
+        if step_problems:
+            continue
+        request = requests_by_id.get(cid)
+        problems.extend(f"{cid}: {p}"
+                        for p in validate_steps(status, steps, request, index))
     return problems

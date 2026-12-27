@@ -148,3 +148,69 @@ def test_validate_output_file_detects_problems(tmp_path):
     problems = validate_output_file(out, req_csv)
     assert any("sorted" in p for p in problems)
     assert any("invalid status" in p for p in problems)
+
+
+def _write_out(tmp_path, status, steps):
+    ds = tmp_path / "dataset"
+    ds.mkdir(exist_ok=True)
+    req_csv = ds / "deletion_requests.csv"
+    req_csv.write_text("case_id,email\ncase_a,a@a.com\n")
+    out = tmp_path / "out.csv"
+    with open(out, "w", newline="", encoding="utf-8") as fh:
+        wr = csv.writer(fh)
+        wr.writerow(["case_id", "deletion_status", "steps_json"])
+        wr.writerow(["case_a", status, json.dumps(steps)])
+    return out, req_csv
+
+
+def test_validate_steps_secondary_ordering():
+    idx = FakeIndex({"evidence_01": FakeFile(datetime(2026, 9, 1, tzinfo=timezone.utc))})
+    req = FakeReq()
+    # Within a phase and operation, system_id/resource_id must ascend
+    bad = [
+        Step(step_no=1, phase=Phase.VERIFICATION, system_id="s", resource_id="r_002",
+             operation="VERIFY_RECORD_ABSENT", state="ABSENT", evidence_id="evidence_01"),
+        Step(step_no=2, phase=Phase.VERIFICATION, system_id="s", resource_id="r_001",
+             operation="VERIFY_RECORD_ABSENT", state="ABSENT", evidence_id="evidence_01"),
+    ]
+    assert any("operation order" in p for p in validate_steps("COMPLETE", bad, req, idx))
+    good = [
+        Step(step_no=1, phase=Phase.VERIFICATION, system_id="s", resource_id="r_001",
+             operation="VERIFY_RECORD_ABSENT", state="ABSENT", evidence_id="evidence_01"),
+        Step(step_no=2, phase=Phase.VERIFICATION, system_id="s", resource_id="r_002",
+             operation="VERIFY_RECORD_ABSENT", state="ABSENT", evidence_id="evidence_01"),
+    ]
+    assert validate_steps("COMPLETE", good, req, idx) == []
+
+
+def test_validate_output_file_detects_incomplete_without_finding(tmp_path):
+    steps = [
+        {"step_no": 1, "phase": "REMEDIATION", "system_id": "s", "resource_id": "r",
+         "operation": "DELETE_RECORD", "state": "ABSENT", "evidence_id": ""},
+        {"step_no": 2, "phase": "VERIFICATION", "system_id": "s", "resource_id": "r",
+         "operation": "VERIFY_RECORD_ABSENT", "state": "ABSENT", "evidence_id": ""},
+    ]
+    out, req_csv = _write_out(tmp_path, "INCOMPLETE", steps)
+    problems = validate_output_file(out, req_csv)
+    assert any("no FINDING" in p for p in problems)
+
+
+def test_validate_output_file_detects_invalid_phase(tmp_path):
+    steps = [{"step_no": 1, "phase": "NOT_A_PHASE", "system_id": "s", "resource_id": "r",
+              "operation": "DELETE_RECORD", "state": "ABSENT", "evidence_id": ""}]
+    out, req_csv = _write_out(tmp_path, "INCOMPLETE", steps)
+    problems = validate_output_file(out, req_csv)
+    assert any("invalid" in p for p in problems)
+
+
+def test_validate_output_file_detects_incomplete_remediation_with_evidence(tmp_path):
+    steps = [
+        {"step_no": 1, "phase": "FINDING", "system_id": "s", "resource_id": "r",
+         "operation": "REPORT_REMAINING_RECORD", "state": "PRESENT",
+         "evidence_id": "evidence_01"},
+        {"step_no": 2, "phase": "REMEDIATION", "system_id": "s", "resource_id": "r",
+         "operation": "DELETE_RECORD", "state": "ABSENT", "evidence_id": "evidence_01"},
+    ]
+    out, req_csv = _write_out(tmp_path, "INCOMPLETE", steps)
+    problems = validate_output_file(out, req_csv)
+    assert any("must have empty" in p for p in problems)
