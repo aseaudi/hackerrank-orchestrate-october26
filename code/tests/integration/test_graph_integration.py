@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1038,3 +1040,105 @@ def test_batch_runner_case_isolation(deps, index, mock_llm, tmp_path):
     assert len(crashed) == 1 and len(ok) == 1
     runner.close()
     deps.investigator.investigate = orig
+
+
+def test_batch_parallel_vision_extractions_stay_case_isolated(deps, index, mock_llm,
+                                                              monkeypatch, tmp_path):
+    """Test coverage note (a): BatchRunner with workers > 1 runs cases
+    concurrently, and vision extractions must stay request-local. Each case's
+    scoped view sees only its own extraction, the shared index never receives a
+    VISION observation, and one case's extracted text never appears in another
+    case's investigate prompts. A barrier forces both cases to be in flight at
+    the same time, so the two vision extractions genuinely overlap instead of
+    running back-to-back."""
+    reqs = [r for r in index.load_requests("sample_deletion_requests.csv")
+            if r.case_id in ("case_05", "case_06")]
+    mock_llm.config.vision_model = "vision-model"
+
+    # Distinct per-case vision text: if request-locality breaks, the markers
+    # cross into the other case's prompts.
+    vision_texts = {
+        "case_05": ("search index inspector console: entry search_9001 for "
+                    "leila.haddad@yahoo.com is still present in the live index. "
+                    "ZZPARALLEL_A"),
+        "case_06": ("account admin console screenshot: profile view for "
+                    "jonas.berg@outlook.com. ZZPARALLEL_B"),
+    }
+
+    def fake_vision(path, client, cfg, *, case_id, node, agent, **kw):
+        return vision_texts[case_id]
+
+    monkeypatch.setattr("src.agents.investigator.vision_extract_text", fake_vision)
+
+    mock_llm.classify_fn = lambda prompt: Classification(
+        authorizes_deletion=True, request_type="delete_account", rationale="mock")
+
+    lock = threading.Lock()
+    calls = {"case_05": 0, "case_06": 0}
+    prompts_by_case = {"case_05": [], "case_06": []}
+    # Force both cases to reach the investigate node simultaneously: the second
+    # case waits here until the first arrives, so the two vision extractions
+    # genuinely overlap (workers > 1).
+    barrier = threading.Barrier(2, timeout=30)
+
+    def structured_fn(node, schema, user_prompt):
+        if node != "investigate":
+            return None
+        case_id = re.search(r"^case_id: (\S+)", user_prompt, re.MULTILINE).group(1)
+        prompts_by_case[case_id].append(user_prompt)
+        with lock:
+            calls[case_id] += 1
+            n = calls[case_id]
+        if n == 1:
+            barrier.wait()
+            # first pass: request the vision extraction
+            return schema(authorizes_deletion=True, status="INCOMPLETE",
+                          status_rationale="need vision", resource_judgements=[],
+                          coverage_concerns=[],
+                          evidence_requests=[EvidenceRequest(
+                              tool="extract_image_vision", argument="evidence_09")])
+        # second pass: judge on the case-local vision evidence
+        if case_id == "case_05":
+            return schema(authorizes_deletion=True, status="INCOMPLETE",
+                          status_rationale="vision grounded",
+                          resource_judgements=[ResourceJudgement(
+                              resource_id="search_9001", state="PRESENT",
+                              evidence_id="evidence_09",
+                              rationale="search index entry visible in evidence_09")],
+                          coverage_concerns=[], evidence_requests=[])
+        # case_06: the deterministic violation (search_001) grounds the plan
+        return schema(authorizes_deletion=True, status="INCOMPLETE",
+                      status_rationale="vision grounded", resource_judgements=[],
+                      coverage_concerns=[], evidence_requests=[])
+
+    mock_llm.structured_fn = structured_fn
+
+    runner = BatchRunner(deps, mock_llm.ledger,
+                         diagnostics_path=tmp_path / "d.jsonl",
+                         results_path=tmp_path / "r.jsonl")
+    results = runner.run(reqs, workers=2, resume=False)
+    runner.close()
+
+    by_id = {r.case_id: r for r in results}
+    assert set(by_id) == {"case_05", "case_06"}
+    assert all(r.error is None for r in results)
+
+    # the shared index never receives a VISION observation
+    assert not any(o.extractor == Extractor.VISION for o in index.observations)
+
+    # positive control: each case's own extraction reached its own prompts
+    assert any("ZZPARALLEL_A" in p for p in prompts_by_case["case_05"])
+    assert any("ZZPARALLEL_B" in p for p in prompts_by_case["case_06"])
+
+    # isolation: neither case's prompts ever contain the other's extraction
+    assert not any("ZZPARALLEL_B" in p for p in prompts_by_case["case_05"])
+    assert not any("ZZPARALLEL_A" in p for p in prompts_by_case["case_06"])
+
+    # the vision-grounded path still worked end-to-end under concurrency
+    assert by_id["case_05"].deletion_status == DeletionStatus.INCOMPLETE
+    assert any(s.phase == Phase.FINDING and s.resource_id == "search_9001"
+               and s.evidence_id == "evidence_09" for s in by_id["case_05"].steps)
+    # case_06's deterministic violation survived the concurrent run too
+    assert by_id["case_06"].deletion_status == DeletionStatus.INCOMPLETE
+    assert any(s.phase == Phase.FINDING and s.resource_id == "search_001"
+               for s in by_id["case_06"].steps)
