@@ -60,6 +60,10 @@ class CaseGraphState(TypedDict, total=False):
     diagnostics: dict
     retry_count: int
     result: Any
+    # Request-local vision observations accumulated across investigation
+    # passes of this case (code review review-3 #2): a reinvestigation seeds
+    # its scoped view with them instead of starting from an empty view.
+    vision_observations: list
 
 
 class WorkflowDeps:
@@ -101,7 +105,8 @@ def build_graph(deps: WorkflowDeps):
     cfg = deps.config
 
     def load_case(state: CaseGraphState) -> CaseGraphState:
-        return {"errors": [], "diagnostics": {}, "retry_count": 0}
+        return {"errors": [], "diagnostics": {}, "retry_count": 0,
+                "vision_observations": []}
 
     def classify_request_node(state: CaseGraphState) -> CaseGraphState:
         req: DeletionRequest = state["request"]
@@ -183,7 +188,8 @@ def build_graph(deps: WorkflowDeps):
         try:
             judgement, tool_log, view = deps.investigator.investigate(
                 req, state["identity"], state["rec"], state["evaluations"],
-                deps.index.load_rules(), cfg.llm.effective_judge_model)
+                deps.index.load_rules(), cfg.llm.effective_judge_model,
+                prior_observations=state.get("vision_observations"))
             diags = dict(state.get("diagnostics", {}))
             diags["investigator_tools"] = tool_log
             diags["llm_status"] = judgement.status
@@ -203,6 +209,11 @@ def build_graph(deps: WorkflowDeps):
             evaluations = dict(state["evaluations"])
             rec_fn = deps.reconstructor
             if view.extra:
+                # Persist the case's request-local observations (code review
+                # review-3 #2): a later reinvestigation seeds its scoped view
+                # with them, so the first pass's vision extractions stay
+                # visible to the second pass's tools and reconstruction.
+                update["vision_observations"] = list(view.extra)
                 # Vision extraction adds grounded MENTION observations to the
                 # request-local scoped view (code review #18); rebuild the
                 # case's cluster over the view so newly surfaced resource

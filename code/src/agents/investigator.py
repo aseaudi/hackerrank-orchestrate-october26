@@ -163,7 +163,9 @@ class InvestigatorAgent:
 
     def investigate(self, req: DeletionRequest, identity: ResolvedIdentity,
                     rec: ReconstructedCase, evaluations: dict[str, Evaluation],
-                    rules: list[DeletionRule], model: str) -> tuple[InvestigationJudgement, list[str], ScopedEvidenceView]:
+                    rules: list[DeletionRule], model: str,
+                    prior_observations: Optional[list[Observation]] = None,
+                    ) -> tuple[InvestigationJudgement, list[str], ScopedEvidenceView]:
         audit_at = req.audit_at
         dossier = build_dossier(req, identity, rec, evaluations, rules, audit_at)
         # append metadata for every evidence file referenced by the timelines so the
@@ -187,7 +189,11 @@ class InvestigatorAgent:
         # Vision extractions are request-local (code review #18): the scoped
         # view merges them into this case's queries without mutating the
         # shared index, so concurrent cases never observe each other's text.
-        view = ScopedEvidenceView(self.index)
+        # A reinvestigation of the same case seeds the view with the prior
+        # pass's request-local observations (code review review-3 #2), so the
+        # second pass's tools still see the first pass's vision extractions
+        # and the reconstruction does not discard vision-only resources.
+        view = ScopedEvidenceView(self.index, extra=list(prior_observations or []))
         judgement: Optional[InvestigationJudgement] = None
         for round_i in range(MAX_TOOL_ROUNDS + 1):
             tool_note = ""

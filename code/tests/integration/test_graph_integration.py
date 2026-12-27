@@ -682,6 +682,74 @@ def test_graph_vision_extraction_is_request_local(deps, index, mock_llm, monkeyp
                    for p in investigate_prompts)
 
 
+def test_graph_vision_observations_persist_across_reinvestigate(deps, index, mock_llm,
+                                                                monkeypatch):
+    """Code review review-3 #2: a case sent back to investigate (COMPLETE
+    without verification steps) must not lose the first pass's request-local
+    vision observations. The second pass's scoped view is seeded with them, so
+    its tools still see the extracted text and the reconstruction keeps the
+    vision-only resources instead of restarting from identity alone."""
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    mock_llm.config.vision_model = "vision-model"
+    vision_text = ("search index inspector console: entry search_9001 for "
+                   "leila.haddad@yahoo.com is still present in the live index. "
+                   "ZZVISIONMARKER")
+    monkeypatch.setattr("src.agents.investigator.vision_extract_text",
+                        lambda *a, **kw: vision_text)
+
+    calls = {"n": 0}
+
+    def structured_fn(node, schema, user_prompt):
+        if node != "investigate":
+            return None
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # first pass: request the vision extraction, then judge COMPLETE
+            return schema(authorizes_deletion=True, status="INCOMPLETE",
+                          status_rationale="need vision", resource_judgements=[],
+                          coverage_concerns=[],
+                          evidence_requests=[EvidenceRequest(
+                              tool="extract_image_vision", argument="evidence_09")])
+        # every later round judges COMPLETE with no further requests
+        return schema(authorizes_deletion=True, status="COMPLETE",
+                      status_rationale="compliant", resource_judgements=[],
+                      coverage_concerns=[], evidence_requests=[])
+
+    mock_llm.structured_fn = structured_fn
+
+    # an empty COMPLETE plan fails validation ("COMPLETE case has no steps")
+    # and routes the case back to investigate exactly once
+    deps.planner.plan = lambda *a, **kw: Plan(status="COMPLETE", steps=[],
+                                              resources=[])
+
+    views_seen = []
+    orig_investigate = deps.investigator.investigate
+
+    def spy_investigate(*args, **kwargs):
+        judgement, tool_log, view = orig_investigate(*args, **kwargs)
+        views_seen.append(view)
+        return judgement, tool_log, view
+
+    monkeypatch.setattr(deps.investigator, "investigate", spy_investigate)
+
+    graph = build_graph(deps)
+    run_case(graph, deps, req)
+
+    # the case was reinvestigated once after the COMPLETE-without-verification
+    # validation failure
+    assert len(views_seen) == 2
+    first, second = views_seen
+    # first pass: the vision extraction landed in the request-local view
+    assert [o.evidence_id for o in first.extra] == ["evidence_09"]
+    # second pass: the view was seeded with the first pass's observations, so
+    # its tools still see the extracted text (pre-fix: an empty view)
+    assert [o.evidence_id for o in second.extra] == ["evidence_09"]
+    assert second.search("ZZVISIONMARKER", before=req.audit_at)
+    assert "ZZVISIONMARKER" in second.text_excerpt("evidence_09",
+                                                   before=req.audit_at)
+
+
 def test_graph_fail_case_unknown_applicability_emits_flagged_placeholder(deps, index, mock_llm):
     """When both the classifier and the investigator fail, authorizes_deletion is
     None: a deterministic deletion row could be wrong for a request that is really

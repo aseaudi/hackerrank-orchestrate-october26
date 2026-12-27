@@ -14,9 +14,11 @@ from src.ingestion.index import EvidenceIndex, ScopedEvidenceView
 from src.ingestion import readers
 from src.llm.client import LLMClient, LLMProviderError
 from src.llm.usage import UsageLedger
-from src.models import EvidenceFile
+from src.models import (DeletionRequest, EvidenceFile, Extractor, Observation,
+                        ObservationKind, ResolvedIdentity)
 from src.planning.citations import CitationResolver
 from src.policies.engine import PolicyEngine
+from src.temporal.reconstructor import ReconstructedCase
 
 from tests.conftest import MockLLM
 
@@ -121,6 +123,52 @@ def test_vision_tool_grounds_text_request_local(tmp_path, monkeypatch):
          EvidenceRequest(tool="search_evidence", argument="account_1234")],
         AUDIT_AT, [], "case_1", view)
     assert "account_1234" in out
+
+
+def test_investigate_seeds_view_with_prior_vision_observations(tmp_path, monkeypatch):
+    """Code review review-3 #2: investigate() seeds the scoped view with the
+    prior pass's request-local vision observations, so a reinvestigation's
+    tools still see the first pass's extracted text without re-extracting."""
+    img = tmp_path / "evidence" / "shot.png"
+    img.parent.mkdir()
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    index = EvidenceIndex(tmp_path)
+    ef = EvidenceFile(file_id="evidence_01", file_path="evidence/shot.png",
+                      origin="customer_upload", captured_at=CAPTURED_AT)
+    index.evidence_files[ef.file_id] = ef
+    llm = MockLLM()
+    llm.config.vision_model = "vision-model"
+    agent = InvestigatorAgent(llm, index, PolicyEngine([]))
+    monkeypatch.setattr(readers, "CACHE_DIR", tmp_path / "cache")
+
+    prior = Observation(
+        evidence_id="evidence_01", source_path="evidence/shot.png",
+        origin="customer_upload", captured_at=CAPTURED_AT,
+        kind=ObservationKind.MENTION, extractor=Extractor.VISION,
+        excerpt="account_1234 ACTIVE", confidence=0.85)
+
+    # no evidence requests: a single structured call, no tool rounds
+    llm.structured_fn = lambda node, schema, user_prompt: schema(
+        authorizes_deletion=True, status="COMPLETE", status_rationale="ok",
+        resource_judgements=[], coverage_concerns=[], evidence_requests=[])
+
+    req = DeletionRequest(case_id="case_1", email="jane@example.com",
+                          requested_at=CAPTURED_AT, reported_status="COMPLETE",
+                          reported_at=CAPTURED_AT, audit_at=AUDIT_AT,
+                          request_text="delete my account")
+    identity = ResolvedIdentity(user_id="user_1", current_email="jane@example.com",
+                                all_identifiers=["jane@example.com", "user_1"])
+    rec = ReconstructedCase(identity=identity, audit_at=AUDIT_AT)
+
+    judgement, tool_log, view = agent.investigate(
+        req, identity, rec, {}, [], "judge-model",
+        prior_observations=[prior])
+    # the seeded observation is visible to this pass's tools ...
+    assert any(o.evidence_id == "evidence_01"
+               for o in view.observations_for_resource("account_1234"))
+    assert "account_1234" in view.text_excerpt("evidence_01", before=AUDIT_AT)
+    # ... and the shared index is still untouched
+    assert index.observations == []
 
 
 def test_vision_tool_reports_diagnostic_on_failure(tmp_path, monkeypatch):
