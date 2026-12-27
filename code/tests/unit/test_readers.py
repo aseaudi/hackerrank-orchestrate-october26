@@ -150,6 +150,25 @@ def test_log_reader_kv_and_state(tmp_path):
     assert started and "ana.k6978@zoho.com" in started[0].excerpt
 
 
+def test_log_reader_blank_lines_keep_excerpt_alignment(tmp_path):
+    lines = [
+        '2026-09-11T06:55:19Z level=INFO service=account_service trace_id=rb-1 resource_id=account_6070 event=profile_lookup_completed rows=1',
+        '',
+        '   ',
+        '2026-09-11T07:28:48Z INFO service=downstream_delivery_service '
+        'event=record_lookup seq=1 system="account_service" resource_id="account_022" '
+        'record_type="USER_PROFILE" result="NOT_FOUND" subject_reference="z@w.com"',
+    ]
+    p = tmp_path / "blank.log"
+    p.write_text("\n".join(lines))
+    obs = read_log_file(_ev(path=str(p)), tmp_path)
+    lookup = [o for o in obs if o.resource_id == "account_022"]
+    assert len(lookup) == 1
+    assert "account_022" in lookup[0].excerpt
+    assert "record_lookup" in lookup[0].excerpt
+    assert lookup[0].fields["result"] == "NOT_FOUND"
+
+
 def test_log_reader_trace_correlation(tmp_path):
     lines = [
         '2026-04-19T06:58:49Z {"severity":"DEBUG","logger":"account_service","service":"account_service","trace_id":"tr-1","event":"profile_lookup_started","lookup_key":"m.khumalo88@gmail.com"}',

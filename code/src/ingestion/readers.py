@@ -420,8 +420,8 @@ def read_log_file(ev: EvidenceFile, root: Path) -> list[Observation]:
     except OSError:
         return []
 
-    # ---- pass 1: parse lines, collect trace_id -> identifier context
-    parsed: list[tuple[Optional[datetime], dict]] = []
+    # ---- pass 1: parse non-blank lines, collect trace_id -> identifier context
+    parsed: list[tuple[str, Optional[datetime], dict]] = []
     trace_ids: dict[str, dict[str, str]] = {}
     for line in lines:
         line = line.strip()
@@ -454,7 +454,7 @@ def read_log_file(ev: EvidenceFile, root: Path) -> list[Observation]:
             gm = re.search(r'\btr-\d+\b', line)
             if gm:
                 kv["trace_id"] = gm.group(0)
-        parsed.append((ts, kv))
+        parsed.append((line, ts, kv))
         trace = kv.get("trace_id") or kv.get("requestId")
         if trace:
             ctx = trace_ids.setdefault(trace, {})
@@ -465,10 +465,9 @@ def read_log_file(ev: EvidenceFile, root: Path) -> list[Observation]:
 
     # ---- pass 2: build observations, merging trace identifier context
     obs: list[Observation] = []
-    for line, (ts, kv) in zip(lines, parsed):
+    for line, ts, kv in parsed:
         if not kv:
             continue
-        line = line.strip()
         rid = kv.get("resource_id")
         service = kv.get("service") or kv.get("logger") or kv.get("function")
         event = kv.get("event", "")
