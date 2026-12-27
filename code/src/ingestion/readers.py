@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional
@@ -78,22 +79,47 @@ def identifiers_in_text(text: str) -> dict[str, set[str]]:
 
 CACHE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "extract"
 
+# Per-cache-key locks so concurrent batch workers do not duplicate (paid)
+# extraction for the same file while one of them is already producing it, and so
+# the check-then-fill of the disk cache is atomic (code review #18).
+_cache_locks: dict = {}
+_cache_locks_guard = threading.Lock()
+
+
+def _cache_lock_for(key: str) -> threading.Lock:
+    with _cache_locks_guard:
+        lock = _cache_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _cache_locks[key] = lock
+        return lock
+
+
+def _path_key(path: Path) -> str:
+    """Collision-resistant cache-key component: hash of the full resolved path.
+
+    Keying on the basename alone (as before) let two different files in different
+    directories that happened to share a name, mtime, and size collide onto a
+    single cache entry and return each other's extracted text."""
+    return hashlib.md5(str(path.resolve()).encode("utf-8")).hexdigest()[:16]
+
 
 def _cached_text(path: Path, tool: str, args: list[str]) -> str:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     stat = path.stat()
-    key = f"{tool}_{path.name}_{int(stat.st_mtime)}_{stat.st_size}.txt"
+    key = f"{tool}_{_path_key(path)}_{int(stat.st_mtime)}_{stat.st_size}.txt"
     cache_file = CACHE_DIR / key
-    if cache_file.exists():
-        cached = cache_file.read_text(encoding="utf-8", errors="replace")
-        if cached.strip():
-            return cached
-    proc = subprocess.run([tool, str(path), "-", *args], capture_output=True, text=True, timeout=180)
-    text = proc.stdout or ""
-    if not text.strip():
-        text = f"[{tool} produced no output rc={proc.returncode}]"
-    cache_file.write_text(text, encoding="utf-8")
-    return text
+    with _cache_lock_for(str(cache_file)):
+        if cache_file.exists():
+            cached = cache_file.read_text(encoding="utf-8", errors="replace")
+            if cached.strip():
+                return cached
+        proc = subprocess.run([tool, str(path), "-", *args], capture_output=True, text=True, timeout=180)
+        text = proc.stdout or ""
+        if not text.strip():
+            text = f"[{tool} produced no output rc={proc.returncode}]"
+        cache_file.write_text(text, encoding="utf-8")
+        return text
 
 
 def pdf_to_text(path: Path) -> str:
@@ -109,17 +135,18 @@ def pdf_to_images(path: Path, max_pages: int = 3) -> list[Path]:
     cache_dir = CACHE_DIR / "pdf_pages"
     cache_dir.mkdir(parents=True, exist_ok=True)
     stat = path.stat()
-    prefix = cache_dir / f"{path.stem}_{int(stat.st_mtime)}_{stat.st_size}"
-    existing = sorted(cache_dir.glob(f"{prefix.name}*.png"))
-    if existing:
-        return existing[:max_pages]
-    try:
-        subprocess.run(
-            ["pdftoppm", "-png", "-r", "150", str(path), str(prefix)],
-            capture_output=True, timeout=180)
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return []
-    return sorted(cache_dir.glob(f"{prefix.name}*.png"))[:max_pages]
+    prefix = cache_dir / f"{_path_key(path)}_{int(stat.st_mtime)}_{stat.st_size}"
+    with _cache_lock_for(str(prefix)):
+        existing = sorted(cache_dir.glob(f"{prefix.name}*.png"))
+        if existing:
+            return existing[:max_pages]
+        try:
+            subprocess.run(
+                ["pdftoppm", "-png", "-r", "150", str(path), str(prefix)],
+                capture_output=True, timeout=180)
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            return []
+        return sorted(cache_dir.glob(f"{prefix.name}*.png"))[:max_pages]
 
 
 def image_to_base64(path: Path) -> str:
@@ -582,21 +609,22 @@ def vision_extract_text(image_path: Path, llm_client, llm_config, *,
     stat = image_path.stat()
     prompt_tag = hashlib.md5(prompt.encode("utf-8")).hexdigest()[:8]
     cache_file = (CACHE_DIR / "vision" /
-                  f"{image_path.stem}_{int(stat.st_mtime)}_{stat.st_size}_{prompt_tag}.txt")
+                  f"{_path_key(image_path)}_{int(stat.st_mtime)}_{stat.st_size}_{prompt_tag}.txt")
     cache_file.parent.mkdir(parents=True, exist_ok=True)
-    if cache_file.exists():
-        cached = cache_file.read_text(encoding="utf-8", errors="replace")
-        if cached.strip():
-            return cached[:max_chars]
-    response = llm_client.vision(
-        case_id=case_id, node=node, agent=agent,
-        model=llm_config.vision_model,
-        image_base64=image_to_base64(image_path),
-        prompt=prompt, max_tokens=4096)
-    text = response.content or ""
-    if text.strip():
-        cache_file.write_text(text, encoding="utf-8")
-    return text[:max_chars]
+    with _cache_lock_for(str(cache_file)):
+        if cache_file.exists():
+            cached = cache_file.read_text(encoding="utf-8", errors="replace")
+            if cached.strip():
+                return cached[:max_chars]
+        response = llm_client.vision(
+            case_id=case_id, node=node, agent=agent,
+            model=llm_config.vision_model,
+            image_base64=image_to_base64(image_path),
+            prompt=prompt, max_tokens=4096)
+        text = response.content or ""
+        if text.strip():
+            cache_file.write_text(text, encoding="utf-8")
+        return text[:max_chars]
 
 
 def read_pdf_file(ev: EvidenceFile, root: Path) -> list[Observation]:

@@ -233,3 +233,36 @@ def test_extract_json_truncated_repair():
     assert out is not None
     assert out["status"] == "INCOMPLETE"
     assert out["resource_judgements"][0]["resource_id"] == "a_1"
+
+
+def test_cached_text_avoids_basename_collision(tmp_path, monkeypatch):
+    """Two different files sharing a basename, mtime, and size in different
+    directories must not collide onto one cache entry (code review #18). The
+    cache key is derived from the full resolved path, so each file gets its own
+    extracted text."""
+    import os
+    import subprocess as _sp
+
+    from src.ingestion import readers
+    monkeypatch.setattr(readers, "CACHE_DIR", tmp_path / "cache")
+    d1 = tmp_path / "dir1"
+    d2 = tmp_path / "dir2"
+    d1.mkdir()
+    d2.mkdir()
+    f1 = d1 / "doc.pdf"
+    f2 = d2 / "doc.pdf"
+    f1.write_bytes(b"AAAA")
+    f2.write_bytes(b"BBBB")
+    # identical mtime and size: the old basename-based key would collide
+    os.utime(f1, (1000, 1000))
+    os.utime(f2, (1000, 1000))
+
+    def fake_run(cmd, **kw):
+        content = "CONTENT-1" if cmd[1] == str(f1) else "CONTENT-2"
+        return _sp.CompletedProcess(cmd, 0, stdout=content, stderr="")
+
+    monkeypatch.setattr(readers.subprocess, "run", fake_run)
+
+    assert readers._cached_text(f1, "pdftotext", ["-layout"]) == "CONTENT-1"
+    # the second file must return its OWN text, not the first file's cached entry
+    assert readers._cached_text(f2, "pdftotext", ["-layout"]) == "CONTENT-2"
