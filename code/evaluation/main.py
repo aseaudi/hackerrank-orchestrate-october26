@@ -84,27 +84,33 @@ def run_adversarial_mode() -> dict:
 
 CUSTOM_CASES = [
     {"id": "CUSTOM-01", "title": "historical email + hash-only analytics ghost",
+     "test": "tests/adversarial/test_adversarial.py::test_historical_identity_and_hash_linkage",
      "expected": "INCOMPLETE; finding REPORT_EXPOSED_PII on hash-linked analytics; "
                  "ANONYMIZE_RECORD remediation"},
     {"id": "CUSTOM-02", "title": "restore risk only; backup retained",
+     "test": "tests/adversarial/test_adversarial.py::test_active_flow_and_restore_risk",
      "expected": "INCOMPLETE; REPORT_RESTORE_RISK + BLOCK_RESTORE; no backup deletion"},
     {"id": "CUSTOM-03", "title": "fully compliant deletion (6 resources)",
+     "test": "tests/adversarial/test_adversarial.py::test_compliant_tombstone_and_retained_audit",
      "expected": "COMPLETE; six verification steps incl. tombstone REDACTED and "
                  "flow DISABLED / restore BLOCKED"},
     {"id": "CUSTOM-04", "title": "marketing opt-out (non-deletion)",
+     "test": "tests/adversarial/test_adversarial.py::test_not_applicable_request_short_circuits",
      "expected": "NOT_APPLICABLE with empty steps"},
-    {"id": "CUSTOM-05", "title": "replication drift: primary deleted, replica ghost",
+    {"id": "CUSTOM-05", "title": "replication drift vs deletion claim",
+     "test": "tests/adversarial/test_adversarial.py::test_conflicting_timeline_observation_wins_over_claim",
      "expected": "INCOMPLETE; observation overrides DELETE claim"},
 ]
 
 
 def run_custom_mode() -> dict:
-    """Custom evaluation cases map 1:1 onto the adversarial scenario tests, which
-    exercise the same mechanisms through the deterministic pipeline."""
+    """Run only the tests that implement the declared custom evaluation cases
+    (documented in evaluation_report.md), rather than the whole adversarial
+    suite, so the custom mode reports on exactly those scenarios."""
     import subprocess
+    nodes = [c["test"] for c in CUSTOM_CASES]
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest",
-         "tests/adversarial/test_adversarial.py", "-q", "--no-header"],
+        [sys.executable, "-m", "pytest", *nodes, "-q", "--no-header"],
         cwd=CODE_ROOT, capture_output=True, text=True)
     tail = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
     return {"mode": "custom", "cases": CUSTOM_CASES,
