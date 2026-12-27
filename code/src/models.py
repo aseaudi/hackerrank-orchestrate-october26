@@ -122,6 +122,23 @@ SYSTEM_BY_FAMILY = {
     "email_delivery": "notification_service",
 }
 
+# Canonical system_id -> record type / category mapping. This is the single
+# source of truth consumed by the SQL/JSON readers (as ``record_type``) and the
+# temporal reconstructor (as ``category``); defining it once here keeps the two
+# views from drifting apart.
+SYSTEM_RECORD_TYPE = {
+    "account_service": "USER_PROFILE",
+    "search_service": "SEARCH_INDEX_ENTRY",
+    "analytics_platform": "ANALYTICS_PROFILE",
+    "support_platform": "SUPPORT_MESSAGE",
+    "export_service": "USER_EXPORT",
+    "integration_service": "DATA_FLOW",
+    "backup_service": "BACKUP_ARCHIVE",
+    "security_service": "SECURITY_AUDIT_LOG",
+    "identity_service": "ACCOUNT_TOMBSTONE",
+    "marketing_platform": "MARKETING_PROFILE",
+}
+
 DIRECT_IDENTIFIER_FIELDS = {"full_name", "name", "display_name", "requester_name",
                             "email", "requester_email", "owner_email", "customer_email",
                             "phone", "requester_phone", "email_hash"}

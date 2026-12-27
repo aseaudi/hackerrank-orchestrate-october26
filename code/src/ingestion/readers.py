@@ -20,7 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
-from ..models import EvidenceFile, Extractor, Observation, ObservationKind
+from ..models import (EvidenceFile, Extractor, Observation, ObservationKind,
+                      SYSTEM_RECORD_TYPE)
 
 # --------------------------------------------------------------------- time utils
 
@@ -148,17 +149,9 @@ TABLE_MAP: list[tuple[str, str, str]] = [
     ("deleted_customer_references", "identity_service", "ACCOUNT_TOMBSTONE"),
 ]
 
-RECORD_TYPE_BY_SYSTEM = {
-    "account_service": "USER_PROFILE",
-    "search_service": "SEARCH_INDEX_ENTRY",
-    "analytics_platform": "ANALYTICS_PROFILE",
-    "support_platform": "SUPPORT_MESSAGE",
-    "export_service": "USER_EXPORT",
-    "integration_service": "DATA_FLOW",
-    "backup_service": "BACKUP_ARCHIVE",
-    "security_service": "SECURITY_AUDIT_LOG",
-    "identity_service": "ACCOUNT_TOMBSTONE",
-}
+# Record type per system. Aliased to the canonical mapping in models.py so the
+# reader view and the reconstructor's category view cannot drift apart.
+RECORD_TYPE_BY_SYSTEM = SYSTEM_RECORD_TYPE
 
 
 def _map_table(table: str) -> tuple[str, str]:
@@ -238,18 +231,9 @@ def read_sql_file(ev: EvidenceFile, root: Path) -> list[Observation]:
 
 # --------------------------------------------------------------------- JSON reader
 
-STORE_SYSTEM = {
-    "account_service": "account_service",
-    "identity_service": "identity_service",
-    "security_service": "security_service",
-    "support_platform": "support_platform",
-    "search_service": "search_service",
-    "analytics_platform": "analytics_platform",
-    "export_service": "export_service",
-    "integration_service": "integration_service",
-    "backup_service": "backup_service",
-    "marketing_platform": "marketing_platform",
-}
+# Valid data_store names, as an identity whitelist. Derived from the canonical
+# system->record-type mapping in models.py so the accepted set stays in sync.
+STORE_SYSTEM = {s: s for s in SYSTEM_RECORD_TYPE}
 
 
 def _json_records_to_obs(ev: EvidenceFile, records: Iterable[dict], *, captured_at: Optional[datetime],

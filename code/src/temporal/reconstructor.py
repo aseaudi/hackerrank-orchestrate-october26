@@ -16,7 +16,7 @@ from typing import Optional
 
 from ..ingestion.index import ActivityRow, EvidenceIndex
 from ..models import (Observation, ObservationKind, ResolvedIdentity, ResourceState,
-                      SYSTEM_BY_FAMILY)
+                      SYSTEM_BY_FAMILY, SYSTEM_RECORD_TYPE)
 
 USER_REF_RE = re.compile(r"\buser_\d+\b")
 RES_TOKEN_RE = re.compile(
@@ -80,18 +80,9 @@ POLICY_INTENT_TREATMENT = {
     "RETAIN_RECORD": "RETAIN",
 }
 
-CATEGORY_BY_SYSTEM = {
-    "account_service": "USER_PROFILE",
-    "search_service": "SEARCH_INDEX_ENTRY",
-    "analytics_platform": "ANALYTICS_PROFILE",
-    "support_platform": "SUPPORT_MESSAGE",
-    "export_service": "USER_EXPORT",
-    "integration_service": "DATA_FLOW",
-    "backup_service": "BACKUP_ARCHIVE",
-    "security_service": "SECURITY_AUDIT_LOG",
-    "identity_service": "ACCOUNT_TOMBSTONE",
-    "marketing_platform": "MARKETING_PROFILE",
-}
+# Category per system. Aliased to the canonical mapping in models.py (the same
+# table the readers use for record_type) so the two views cannot drift apart.
+CATEGORY_BY_SYSTEM = SYSTEM_RECORD_TYPE
 
 CATEGORY_BY_FAMILY = {
     "object": "SUPPORT_ATTACHMENT",

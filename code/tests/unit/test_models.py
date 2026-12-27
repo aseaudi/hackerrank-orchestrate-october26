@@ -46,3 +46,18 @@ def test_serialize_steps_key_order_and_numbers():
 
 def test_not_applicable_status_values():
     assert {s.value for s in DeletionStatus} == {"COMPLETE", "INCOMPLETE", "NOT_APPLICABLE"}
+
+
+def test_system_record_type_is_single_source_of_truth():
+    """The reader record_type view, the reconstructor category view, and the
+    data_store whitelist must all derive from one canonical mapping so they
+    cannot drift apart (code review #15)."""
+    from src.ingestion.readers import RECORD_TYPE_BY_SYSTEM, STORE_SYSTEM
+    from src.models import SYSTEM_RECORD_TYPE
+    from src.temporal.reconstructor import CATEGORY_BY_SYSTEM
+
+    assert RECORD_TYPE_BY_SYSTEM is SYSTEM_RECORD_TYPE
+    assert CATEGORY_BY_SYSTEM is SYSTEM_RECORD_TYPE
+    # STORE_SYSTEM is an identity whitelist over the same system ids
+    assert set(STORE_SYSTEM) == set(SYSTEM_RECORD_TYPE)
+    assert all(STORE_SYSTEM[s] == s for s in STORE_SYSTEM)
