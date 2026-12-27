@@ -156,6 +156,38 @@ def test_support_message_states():
     assert redacted._build_timeline("support_1", AUDIT).state == ResourceState.REDACTED
 
 
+def test_support_message_non_requester_identifier_blocks_redacted():
+    # A conversation still carrying a plain `email` field (not requester_*) is
+    # still exposing identifiers and must not be marked REDACTED.
+    tl = _recon([_obs(ObservationKind.RECORD_PRESENT, "support_1", "support_platform",
+                      requester_email=None, requester_name=None, requester_phone=None,
+                      email="a@b.com")])._build_timeline("support_1", AUDIT)
+    assert tl.state == ResourceState.PRESENT
+    assert "email" in tl.exposed_fields
+    # customer_reference alone is a stable internal reference preserved after
+    # redaction (like a tombstone's user_id), so the record stays REDACTED.
+    ref_only = _recon([_obs(ObservationKind.RECORD_PRESENT, "support_1",
+                            "support_platform", requester_email=None, requester_name=None,
+                            requester_phone=None, customer_reference="user_01")]) \
+        ._build_timeline("support_1", AUDIT)
+    assert ref_only.state == ResourceState.REDACTED
+
+
+def test_product_telemetry_states():
+    # PRODUCT_TELEMETRY is an attributable category: identifiers present ->
+    # PRESENT with exposed fields; no identifiers -> ANONYMIZED (not PRESENT).
+    exposed = _recon([_obs(ObservationKind.RECORD_PRESENT, "telemetry_1",
+                           "analytics_platform", email="a@b.com", customer_reference="user_01")]) \
+        ._build_timeline("telemetry_1", AUDIT)
+    assert exposed.state == ResourceState.PRESENT
+    assert "email" in exposed.exposed_fields
+    clean = _recon([_obs(ObservationKind.RECORD_PRESENT, "telemetry_1",
+                         "analytics_platform", email=None, customer_reference=None,
+                         user_id=None)]) \
+        ._build_timeline("telemetry_1", AUDIT)
+    assert clean.state == ResourceState.ANONYMIZED
+
+
 def test_result_column_backup_states():
     # lookup-style sources (manifests, connector configs, record_lookup logs)
     # carry the restore state in `result`; it must not collapse to PRESENT

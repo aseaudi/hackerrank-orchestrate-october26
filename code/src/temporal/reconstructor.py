@@ -104,11 +104,16 @@ IDENTITY_FIELDS_BY_CATEGORY = {
                      "p_phone", "p_email_hash"),
     "SEARCH_INDEX_ENTRY": ("display_name", "email", "phone", "email_hash"),
     "ANALYTICS_PROFILE": ("email", "phone", "email_hash", "customer_reference", "user_id"),
+    "PRODUCT_TELEMETRY": ("email", "phone", "email_hash", "customer_reference", "user_id"),
     "ACCOUNT_TOMBSTONE": ("name", "email", "phone", "email_hash"),
     "SUPPORT_MESSAGE": ("requester_name", "requester_email", "requester_phone", "email",
                         "customer_reference"),
+    "SUPPORT_ATTACHMENT": ("uploaded_by", "email", "customer_reference"),
     "MARKETING_PROFILE": ("name", "email", "phone", "email_hash"),
     "USER_EXPORT": ("owner_email", "owner_phone"),
+    "CACHE_ENTRY": ("email", "phone", "email_hash", "user_id"),
+    "EMAIL_DELIVERY_LOG": ("email", "recipient_email"),
+    "LEGAL_HOLD_RECORD": ("subject_reference", "email", "user_id"),
     "USER_PROFILE_EXTRA": (),
 }
 
@@ -675,7 +680,10 @@ class TemporalReconstructor:
         if category == "SECURITY_AUDIT_LOG":
             return ResourceState.PRESENT, []
         exposed = _non_null_identifiers(f, category)
-        if category in ("ANALYTICS_PROFILE",):
+        if category in ("ANALYTICS_PROFILE", "PRODUCT_TELEMETRY"):
+            # Both are "attributable" categories: a record with no live
+            # identifiers has already been anonymized; one with any identifier
+            # is still present and exposing PII.
             if not exposed:
                 return ResourceState.ANONYMIZED, []
             return ResourceState.PRESENT, exposed
@@ -684,9 +692,13 @@ class TemporalReconstructor:
                 return ResourceState.REDACTED, []
             return ResourceState.PRESENT, exposed
         if category in ("SUPPORT_MESSAGE",):
-            # attachments handled elsewhere; conversations are redacted when requester fields null
-            core = [x for x in exposed if x.startswith("requester_")]
-            if not core:
+            # attachments handled elsewhere; conversations are redacted when all
+            # direct identifier fields are null. customer_reference is a stable
+            # internal reference preserved after redaction (like a tombstone's
+            # user_id), not exposed PII — but a remaining email or requester
+            # field means the record is still present and exposing identifiers.
+            direct = [x for x in exposed if x != "customer_reference"]
+            if not direct:
                 return ResourceState.REDACTED, []
             return ResourceState.PRESENT, exposed
         if category in ("SEARCH_INDEX_ENTRY", "USER_PROFILE", "MARKETING_PROFILE"):
