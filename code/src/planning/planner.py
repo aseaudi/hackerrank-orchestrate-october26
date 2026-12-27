@@ -165,8 +165,15 @@ class StepPlanner:
                     state = ResourceState.PRESENT
                     state_source = "llm_mention"
                     state_evidence_override = mention_evidence
+                    # Re-evaluate with the same condition inputs as the normal
+                    # policy pass (latest observation fields + audit_at) so
+                    # retention/legal-hold/shared-context conditions keep their
+                    # outcome for mention-upgraded resources.
                     ev = self.engine.evaluate(
                         rid, tl.system_id, tl.category, state, tl.exposed_fields,
+                        fields=(tl.latest_observation.fields
+                                if tl.latest_observation else {}),
+                        audit_at=req.audit_at,
                         policy_intent=tl.policy_intent)
                     violation = ev.violation
                     verify_op = ev.verify_op
@@ -196,6 +203,9 @@ class StepPlanner:
                         (tl.category == "BACKUP_ARCHIVE" and state == ResourceState.ACTIVE):
                     new_ev = self.engine.evaluate(rid, tl.system_id, tl.category, state,
                                                   tl.exposed_fields,
+                                                  fields=(tl.latest_observation.fields
+                                                          if tl.latest_observation else {}),
+                                                  audit_at=req.audit_at,
                                                   policy_intent=tl.policy_intent)
                     if new_ev.violation is not None:
                         discrepancies.append(

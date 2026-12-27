@@ -229,6 +229,49 @@ def test_eligible_co_located_mention_can_upgrade_unknown_state(planner):
     assert any(s.operation == "DELETE_RECORD" for s in plan.steps)
 
 
+def test_mention_upgrade_reevaluation_keeps_condition_inputs(planner):
+    """Issue #10: the mention-upgrade re-evaluation must pass the same condition
+    inputs (latest observation fields + audit_at) as the normal policy pass, so
+    field-dependent conditions keep their outcome for upgraded resources."""
+    rules = RULES + [
+        DeletionRule(rule_id="rule_05", data_category="SUPPORT_MESSAGE",
+                     condition="shared context", required_action="REDACT"),
+    ]
+    engine = PolicyEngine(rules)
+    planner = StepPlanner(engine, FakeCitations())
+
+    mention = Observation(
+        evidence_id="evidence_58", source_path="delivery.pdf", captured_at=AUDIT,
+        kind=ObservationKind.MENTION, extractor=Extractor.PDF,
+        excerpt="support_001 belongs to a@b.com and remains in the archive")
+    tl = _timeline("support_001", "support_platform", "SUPPORT_MESSAGE",
+                   ResourceState.UNKNOWN)
+    tl.mentions = [mention]
+    # The latest observation carries shared_context=false, which fails the
+    # REDACT condition and triggers the DELETE fallback.
+    tl.latest_observation = Observation(
+        evidence_id="evidence_58", source_path="delivery.pdf", captured_at=AUDIT,
+        kind=ObservationKind.RECORD_PRESENT, extractor=Extractor.PDF,
+        system="support_platform", resource_id="support_001",
+        fields={"shared_context": "false"},
+        excerpt="support_001 shared_context=false")
+    evaluations = {"support_001": engine.evaluate(
+        "support_001", tl.system_id, tl.category, tl.state, tl.exposed_fields,
+        fields=tl.latest_observation.fields, audit_at=AUDIT)}
+    rec = _rec({"support_001": tl})
+    judgement = InvestigationJudgement(
+        status="INCOMPLETE", resource_judgements=[ResourceJudgement(
+            resource_id="support_001", state="PRESENT", violated=True,
+            evidence_id="evidence_58", treatment="DELETE")])
+    plan = planner.plan(_req(), _identity(), rec, evaluations, judgement)
+    assert plan.resources[0].state == ResourceState.PRESENT
+    assert plan.resources[0].state_source == "llm_mention"
+    # The re-evaluation saw shared_context=false -> DELETE fallback, not REDACT.
+    rems = [s.operation for s in plan.steps if s.phase == Phase.REMEDIATION]
+    assert "DELETE_RECORD" in rems
+    assert "REDACT_RECORD" not in rems
+
+
 def test_incomplete_steps_have_empty_evidence_for_remediation(planner):
     tls = {
         "search_001": _timeline("search_001", "search_service", "SEARCH_INDEX_ENTRY",
