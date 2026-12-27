@@ -206,32 +206,39 @@ def test_released_hold_falls_back_to_delete(engine):
     assert ev.violation is not None and ev.violation.remediation_op == "DELETE_RECORD"
 
 
-def test_policy_intent_retain_overrides_category_delete(engine):
+def test_policy_intent_does_not_override_category_delete(engine):
+    # Activities are claims: a worker RETAIN op must not override the USER_PROFILE
+    # DELETE rule. The rule action governs.
     ev = engine.evaluate("account_001", "account_service", "USER_PROFILE",
                          ResourceState.PRESENT, ["email"], policy_intent="RETAIN")
-    assert ev.required_action == "RETAIN"
-    assert ev.satisfied and ev.verify_op == "VERIFY_RECORD_PRESENT"
+    assert ev.required_action == "DELETE"
+    assert not ev.satisfied
+    assert ev.violation is not None and ev.violation.remediation_op == "DELETE_RECORD"
 
 
-def test_policy_intent_redact_overrides_condition_fallback(engine):
-    # SUPPORT_MESSAGE falls back to DELETE when its REDACT condition fails, but a
-    # worker REDACT_RECORD op is the authoritative treatment class.
+def test_policy_intent_does_not_override_condition_fallback(engine):
+    # SUPPORT_MESSAGE falls back to DELETE when its REDACT condition fails; a
+    # worker REDACT op must not resurrect the REDACT treatment.
     ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
                          ResourceState.PRESENT, ["requester_email"],
                          fields={"shared_context": "false"},
                          policy_intent="REDACT")
-    assert ev.required_action == "REDACT"
-    assert ev.violation is not None and ev.violation.remediation_op == "REDACT_RECORD"
-
-
-def test_policy_intent_delete_overrides_retain_fallback(engine):
-    ev = engine.evaluate("support_002", "support_platform", "SUPPORT_MESSAGE",
-                         ResourceState.PRESENT, [], policy_intent="DELETE")
     assert ev.required_action == "DELETE"
     assert ev.violation is not None and ev.violation.remediation_op == "DELETE_RECORD"
 
 
-def test_policy_intent_anonymize_overrides_category(engine):
+def test_policy_intent_does_not_override_retain_condition(engine):
+    # A worker DELETE op must not override the SUPPORT_MESSAGE REDACT rule when
+    # its shared-context condition conservatively holds.
+    ev = engine.evaluate("support_002", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, [], policy_intent="DELETE")
+    assert ev.required_action == "REDACT"
+    assert ev.violation is not None and ev.violation.remediation_op == "REDACT_RECORD"
+
+
+def test_policy_intent_matching_category_action_is_consistent(engine):
+    # When the worker op happens to match the rule action the outcome is the
+    # same as the rule alone (ANONYMIZE for an attributable analytics profile).
     ev = engine.evaluate("analytics_1", "analytics_platform", "ANALYTICS_PROFILE",
                          ResourceState.PRESENT, ["email"], policy_intent="ANONYMIZE")
     assert ev.required_action == "ANONYMIZE"

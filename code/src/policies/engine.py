@@ -154,12 +154,11 @@ class PolicyEngine:
                  fields: Optional[dict] = None,
                  audit_at: Optional[datetime] = None,
                  policy_intent: Optional[str] = None) -> Evaluation:
-        # Policy-intent override: when policy_intent is supplied (a treatment class the
-        # caller recovered from a deletion-worker / service operation type), it is the
-        # authoritative required_action — the platform's own policy already classified
-        # the record. It overrides the evidence-inferred category action and the
-        # condition fallback below (e.g. an analytics-hosted contact record the worker
-        # tried to DELETE is a marketing record, not an analytics profile to anonymize).
+        # NOTE: policy_intent (a treatment class recovered from a deletion-worker /
+        # service operation type) is deliberately NOT used to override the rule.
+        # Activities are claims, not evidence; the contract requires applying
+        # deletion_rules.csv. The parameter is accepted for call-site compatibility
+        # but ignored.
         fields = fields or {}
         rule = self.rule_for(category)
         condition_applies = self._condition_applies(rule, state, fields, audit_at)
@@ -173,7 +172,7 @@ class PolicyEngine:
                 # record is preserved rather than destroyed.
                 fallback_action = "RETAIN"
 
-        if category == "BACKUP_ARCHIVE" and fallback_action is None and policy_intent is None:
+        if category == "BACKUP_ARCHIVE" and fallback_action is None:
             required = "RETAIN"
             if state == ResourceState.ACTIVE:      # restore_allowed=true
                 v = Violation(resource_id, system_id, category,
@@ -200,11 +199,8 @@ class PolicyEngine:
                               satisfied=False, violation=None,
                               rationale="backup state not established by eligible evidence")
 
-        if policy_intent is not None:
-            required = policy_intent
-        else:
-            required = fallback_action or (rule.required_action if rule is not None
-                                           else LIFECYCLE_ACTIONS.get(category))
+        required = fallback_action or (rule.required_action if rule is not None
+                                       else LIFECYCLE_ACTIONS.get(category))
         if required is None:
             return Evaluation(resource_id, system_id, category, state, "UNKNOWN",
                               satisfied=True, rationale="no policy mapping; no action required")
