@@ -51,9 +51,11 @@ class WorkflowDeps:
         self.citations = CitationResolver(index)
         self.planner = StepPlanner(self.engine, self.citations)
         self.reconstructor = TemporalReconstructor(index)
-        self.investigator = InvestigatorAgent(client, index, self.engine, self.citations)
-        # resolve()/refresh() are lock-guarded, so one resolver is safely shared
+        self.investigator = InvestigatorAgent(client, index, self.engine)
+        # resolve() is lock-guarded, so one resolver is safely shared
         # across batch worker threads; building it per case re-indexed every row.
+        # Vision observations are request-local (code review #18), so the
+        # resolver is never mutated after build.
         self.identity_resolver = IdentityResolver(index)
 
 
@@ -159,7 +161,7 @@ def build_graph(deps: WorkflowDeps):
         req: DeletionRequest = state["request"]
         update: CaseGraphState = {"errors": state.get("errors", [])}
         try:
-            judgement, tool_log = deps.investigator.investigate(
+            judgement, tool_log, view = deps.investigator.investigate(
                 req, state["identity"], state["rec"], state["evaluations"],
                 deps.index.load_rules(), cfg.llm.effective_judge_model)
             diags = dict(state.get("diagnostics", {}))
@@ -179,12 +181,15 @@ def build_graph(deps: WorkflowDeps):
             # a LINK activity); never trust an LLM-only ID.
             rec = state["rec"]
             evaluations = dict(state["evaluations"])
-            if any(t.startswith(("extract_pdf_vision(", "extract_image_vision("))
-                   for t in tool_log):
+            rec_fn = deps.reconstructor
+            if view.extra:
                 # Vision extraction adds grounded MENTION observations to the
-                # shared index; rebuild the case's cluster so newly surfaced
-                # resource tokens and mention evidence reach the planner.
-                rec = deps.reconstructor.discover_cluster(state["identity"], req.audit_at)
+                # request-local scoped view (code review #18); rebuild the
+                # case's cluster over the view so newly surfaced resource
+                # tokens and mention evidence reach the planner, without
+                # mutating the shared index for concurrent cases.
+                rec_fn = TemporalReconstructor(view)
+                rec = rec_fn.discover_cluster(state["identity"], req.audit_at)
                 evaluations = evaluate_timelines(deps.engine, rec, req.audit_at)
                 update["rec"] = rec
                 update["evaluations"] = evaluations
@@ -194,10 +199,10 @@ def build_graph(deps: WorkflowDeps):
                 rid = resource_judgement.resource_id
                 if rid in new_timelines:
                     continue
-                timeline = deps.reconstructor.build_timeline(rid, req.audit_at)
+                timeline = rec_fn.build_timeline(rid, req.audit_at)
                 if timeline is None or not (timeline.observations or timeline.mentions):
                     continue
-                if not deps.reconstructor.subject_grounded(
+                if not rec_fn.subject_grounded(
                         rid, timeline, state["identity"], req.audit_at):
                     continue
                 new_timelines[rid] = timeline

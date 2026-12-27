@@ -8,13 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from src.agents.investigator import InvestigatorAgent
+from src.agents.investigator import EvidenceRequest, InvestigatorAgent
 from src.config import LLMConfig
-from src.ingestion.index import EvidenceIndex
+from src.ingestion.index import EvidenceIndex, ScopedEvidenceView
 from src.ingestion import readers
 from src.llm.client import LLMClient, LLMProviderError
 from src.llm.usage import UsageLedger
-from src.models import EvidenceFile, Extractor, ObservationKind
+from src.models import EvidenceFile
 from src.planning.citations import CitationResolver
 from src.policies.engine import PolicyEngine
 
@@ -62,7 +62,12 @@ def test_vision_extract_text_surfaces_provider_errors(tmp_path, monkeypatch):
                                     case_id="c", node="n", agent="a")
 
 
-def test_vision_tool_grounds_text_in_index(tmp_path, monkeypatch):
+def test_vision_tool_grounds_text_request_local(tmp_path, monkeypatch):
+    """Code review #18: vision extractions are request-local. The requesting
+    case sees its own extracted text through the scoped view (discovery,
+    search, read-back), while the shared index, another case's view, and the
+    citation metadata stay untouched — concurrent cases can never observe each
+    other's extracted text."""
     img = tmp_path / "evidence" / "shot.png"
     img.parent.mkdir()
     img.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -73,29 +78,49 @@ def test_vision_tool_grounds_text_in_index(tmp_path, monkeypatch):
     citations = CitationResolver(index)
     llm = MockLLM()
     llm.config.vision_model = "vision-model"
-    agent = InvestigatorAgent(llm, index, PolicyEngine([]), citations)
+    agent = InvestigatorAgent(llm, index, PolicyEngine([]))
     monkeypatch.setattr(readers, "CACHE_DIR", tmp_path / "cache")
 
     text = "customer jane@example.com\naccount_1234 ACTIVE\n"
     monkeypatch.setattr("src.agents.investigator.vision_extract_text",
                         lambda *a, **kw: text)
-    body = agent._vision_extract_tool("evidence_01", AUDIT_AT, "case_1", want_pdf=False)
+    view = ScopedEvidenceView(index)
+    body = agent._vision_extract_tool("evidence_01", AUDIT_AT, "case_1",
+                                      want_pdf=False, view=view)
     assert "account_1234" in body
 
-    vision_obs = [o for o in index.observations
-                  if o.extractor == Extractor.VISION and o.kind == ObservationKind.MENTION]
-    assert len(vision_obs) == 1
-    assert vision_obs[0].captured_at == CAPTURED_AT
+    # the shared index is never mutated by a vision extraction
+    assert index.observations == []
+    assert len(view.extra) == 1
+    assert view.extra[0].captured_at == CAPTURED_AT
+    # the requesting case sees it through the scoped view ...
     assert any(o.evidence_id == "evidence_01"
-               for o in index.observations_for_identifiers(["jane@example.com"]))
+               for o in view.observations_for_identifiers(["jane@example.com"]))
     assert any(o.evidence_id == "evidence_01"
-               for o in index.observations_for_resource("account_1234"))
+               for o in view.observations_for_resource("account_1234"))
+    assert any(o.evidence_id == "evidence_01"
+               for o in view.search("account_1234", before=AUDIT_AT))
+    assert "account_1234" in view.text_excerpt("evidence_01", before=AUDIT_AT)
+    # ... while another case's view over the same index does not
+    other = ScopedEvidenceView(index)
+    assert not other.observations_for_identifiers(["jane@example.com"])
+    assert not other.observations_for_resource("account_1234")
+    assert not other.search("account_1234", before=AUDIT_AT)
+    # citation metadata is untouched: no global refresh side effect
     assert citations.resolve("account_1234", "account_service", AUDIT_AT,
-                             allow_mentions=True) == ("evidence_01", "observed")
+                             allow_mentions=True) == (None, "none")
 
     # repeated extraction must not duplicate observations
-    agent._vision_extract_tool("evidence_01", AUDIT_AT, "case_1", want_pdf=False)
-    assert sum(1 for o in index.observations if o.extractor == Extractor.VISION) == 1
+    agent._vision_extract_tool("evidence_01", AUDIT_AT, "case_1",
+                               want_pdf=False, view=view)
+    assert len(view.extra) == 1
+
+    # the case's own tools read back the request-local extraction
+    out = agent._run_tools(
+        [EvidenceRequest(tool="read_evidence", argument="evidence_01"),
+         EvidenceRequest(tool="search_evidence", argument="account_1234")],
+        AUDIT_AT, [], "case_1", view)
+    assert "account_1234" in out
 
 
 def test_vision_tool_reports_diagnostic_on_failure(tmp_path, monkeypatch):
@@ -114,7 +139,8 @@ def test_vision_tool_reports_diagnostic_on_failure(tmp_path, monkeypatch):
         raise LLMProviderError("provider 401 unauthorized")
 
     monkeypatch.setattr("src.agents.investigator.vision_extract_text", fail)
-    body = agent._vision_extract_tool("evidence_01", AUDIT_AT, "case_1", want_pdf=False)
+    body = agent._vision_extract_tool("evidence_01", AUDIT_AT, "case_1",
+                                      want_pdf=False, view=ScopedEvidenceView(index))
     assert "401 unauthorized" in body
     assert index.observations == []
 
@@ -131,6 +157,7 @@ def test_vision_tool_refuses_post_cutoff_evidence(tmp_path, monkeypatch):
     called = []
     monkeypatch.setattr("src.agents.investigator.vision_extract_text",
                         lambda *a, **kw: called.append(1) or "text")
-    body = agent._vision_extract_tool("evidence_01", AUDIT_AT, "case_1", want_pdf=False)
+    body = agent._vision_extract_tool("evidence_01", AUDIT_AT, "case_1",
+                                      want_pdf=False, view=ScopedEvidenceView(index))
     assert "not eligible at audit_at" in body
     assert not called

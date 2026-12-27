@@ -73,6 +73,18 @@ class StepPlanner:
         self.citations = citations
 
     @staticmethod
+    def _coverage_gap(ev: Optional[Evaluation]) -> bool:
+        """True when an evaluation is unsatisfied without an actionable
+        violation: the required treatment cannot be proven from eligible
+        evidence (UNKNOWN record states, indeterminate flow/restore states,
+        RETAIN records in a wrong/missing state)."""
+        return bool(
+            ev and not ev.satisfied
+            and (ev.violation is None
+                 or (ev.required_action == "RETAIN"
+                     and ev.violation.remediation_op == "DELETE_RECORD")))
+
+    @staticmethod
     def _mention_upgrade(tl: ResourceTimeline, identity: ResolvedIdentity,
                          judgement, audit_at: datetime) -> Optional[str]:
         evidence_id = judgement.evidence_id
@@ -135,23 +147,7 @@ class StepPlanner:
             # eligible evidence. This blocks COMPLETE for RETAIN records in a
             # wrong/missing state, DATA_FLOW in PRESENT/BLOCKED state, and any
             # other indeterminate policy outcome.
-            coverage_gap = bool(
-                ev and not ev.satisfied
-                and (ev.violation is None
-                     or (ev.required_action == "RETAIN"
-                         and ev.violation.remediation_op == "DELETE_RECORD")))
-            if coverage_gap:
-                if ev.required_action == "RETAIN":
-                    concerns.append(
-                        f"{rid}: retained record state is not established or the record is missing")
-                else:
-                    concerns.append(
-                        f"{rid}: required treatment is not established by eligible evidence")
-                # A coverage gap is never permission to delete or otherwise
-                # remediate: RETAIN preservation and indeterminate flow/restore
-                # states block COMPLETE without authorizing a destructive action.
-                violation = None
-                violated = False
+            coverage_gap = self._coverage_gap(ev)
             if j is not None:
                 try:
                     j_state = ResourceState(j.state)
@@ -178,6 +174,14 @@ class StepPlanner:
                     violation = ev.violation
                     verify_op = ev.verify_op
                     violated = violation is not None
+                    # The upgrade establishes the state from eligible mention
+                    # evidence, so a prior coverage gap is resolved; recompute
+                    # it against the new evaluation (a BACKUP_ARCHIVE upgraded
+                    # to PRESENT can still be a gap: restore access remains
+                    # unestablished). Without this, a mention-upgraded resource
+                    # keeps its stale gap and emits remediation without the
+                    # verification step the contract requires.
+                    coverage_gap = self._coverage_gap(ev)
                 elif j_state != det_state:
                     discrepancies.append(
                         f"{rid}: LLM state {j_state.value} differs from deterministic "
@@ -194,6 +198,19 @@ class StepPlanner:
                         # remediation. Findings must come from deterministic
                         # policy evaluation and evidence-backed state.
                         concerns.append(f"{rid}: LLM flagged violation without deterministic basis")
+
+            if coverage_gap:
+                if ev.required_action == "RETAIN":
+                    concerns.append(
+                        f"{rid}: retained record state is not established or the record is missing")
+                else:
+                    concerns.append(
+                        f"{rid}: required treatment is not established by eligible evidence")
+                # A coverage gap is never permission to delete or otherwise
+                # remediate: RETAIN preservation and indeterminate flow/restore
+                # states block COMPLETE without authorizing a destructive action.
+                violation = None
+                violated = False
 
             # safety gate: a PRESENT/ACTIVE record under a destructive requirement can
             # never be compliant, regardless of LLM output

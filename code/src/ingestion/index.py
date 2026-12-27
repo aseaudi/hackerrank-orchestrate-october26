@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import csv
 import re
-import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -55,7 +54,6 @@ class EvidenceIndex:
         # id in O(1) instead of scanning every row per step (code review #20)
         self._act_by_id: dict[str, ActivityRow] = {}
         self._audit_by_id: dict[str, IdentityChange] = {}
-        self._lock = threading.RLock()
         self._built = False
 
     # ------------------------------------------------------------------ build
@@ -147,31 +145,6 @@ class EvidenceIndex:
         if isinstance(h, str) and len(h) >= 16:
             keys.add(("hs", h.lower()))
         return keys
-
-    def add_observations(self, obs: list[Observation]) -> int:
-        """Append observations after build (used for on-demand vision extraction).
-
-        Deduplicates by (evidence_id, extractor, excerpt) so repeated vision
-        extraction of the same file across concurrent cases does not accumulate
-        duplicate facts. Returns the number of observations added.
-        """
-        added = 0
-        with self._lock:
-            seen = {(o.evidence_id, o.extractor, o.excerpt) for o in self.observations}
-            base = len(self.observations)
-            for ob in obs:
-                key = (ob.evidence_id, ob.extractor, ob.excerpt)
-                if key in seen:
-                    continue
-                seen.add(key)
-                pos = base + added
-                self.observations.append(ob)
-                added += 1
-                for k in self._observation_keys(ob):
-                    self._obs_by_key[k].add(pos)
-                if ob.resource_id:
-                    self._obs_by_resource[ob.resource_id].add(pos)
-        return added
 
     # ------------------------------------------------------------------ queries
 
@@ -321,3 +294,98 @@ class EvidenceIndex:
     def load_rules(self) -> list[DeletionRule]:
         with open(self.dataset_dir / "deletion_rules.csv", encoding="utf-8") as fh:
             return [DeletionRule(**row) for row in csv.DictReader(fh)]
+
+
+class ScopedEvidenceView:
+    """Read-only view of the global index plus request-local observations.
+
+    Vision extractions are scoped to the case that requested them: concurrent
+    cases must never observe each other's extracted text (code review #18).
+    The view merges a mutable request-local observation list into the same
+    query interface the investigator tools and the temporal reconstructor
+    use, without mutating shared state. The evidence manifest and activities
+    are global and immutable after build, so they delegate directly.
+    """
+
+    def __init__(self, base: EvidenceIndex,
+                 extra: Optional[list[Observation]] = None):
+        self._base = base
+        # request-local: appended by the vision tools, read by every query
+        self.extra: list[Observation] = extra if extra is not None else []
+        self.evidence_files = base.evidence_files
+        self.dataset_dir = base.dataset_dir
+
+    def remember(self, ob: Observation) -> bool:
+        """Append a request-local observation; dedup by (evidence, extractor, excerpt)."""
+        key = (ob.evidence_id, ob.extractor, ob.excerpt)
+        if any((o.evidence_id, o.extractor, o.excerpt) == key for o in self.extra):
+            return False
+        self.extra.append(ob)
+        return True
+
+    @staticmethod
+    def _eligible(ob: Observation, before: Optional[datetime]) -> bool:
+        return before is None or (ob.captured_at is not None and ob.captured_at <= before)
+
+    def observations_for_identifiers(self, identifiers: list[str],
+                                     before: Optional[datetime] = None) -> list[Observation]:
+        out = self._base.observations_for_identifiers(identifiers, before=before)
+        seen = {id(o) for o in out}
+        wanted = set(self._base._ident_keys(identifiers))
+        for ob in self.extra:
+            if id(ob) in seen or not self._eligible(ob, before):
+                continue
+            if wanted & EvidenceIndex._observation_keys(ob):
+                out.append(ob)
+                seen.add(id(ob))
+        out.sort(key=lambda o: (o.captured_at or _MIN_DT, o.evidence_id))
+        return out
+
+    def observations_for_resource(self, resource_id: str,
+                                  before: Optional[datetime] = None) -> list[Observation]:
+        out = self._base.observations_for_resource(resource_id, before=before)
+        seen = {id(o) for o in out}
+        for ob in self.extra:
+            if id(ob) in seen or not self._eligible(ob, before):
+                continue
+            if ("res", resource_id) in EvidenceIndex._observation_keys(ob):
+                out.append(ob)
+                seen.add(id(ob))
+        out.sort(key=lambda o: (o.captured_at or _MIN_DT, o.evidence_id,
+                                o.observed_at or _MIN_DT))
+        return out
+
+    def activities_for_resource(self, resource_id: str,
+                                before: Optional[datetime] = None) -> list[ActivityRow]:
+        return self._base.activities_for_resource(resource_id, before=before)
+
+    def activities_for_identifiers(self, identifiers: list[str],
+                                   before: Optional[datetime] = None) -> list[ActivityRow]:
+        return self._base.activities_for_identifiers(identifiers, before=before)
+
+    def search(self, query: str, before: Optional[datetime] = None,
+               limit: int = 40) -> list[Observation]:
+        out = self._base.search(query, before=before, limit=limit)
+        seen = {id(o) for o in out}
+        q = query.lower().strip()
+        for ob in self.extra:
+            if len(out) >= limit:
+                break
+            if id(ob) in seen or not self._eligible(ob, before):
+                continue
+            hay = (ob.excerpt + " " + " ".join(str(v) for v in ob.fields.values())).lower()
+            if q in hay:
+                out.append(ob)
+                seen.add(id(ob))
+        return out
+
+    def text_excerpt(self, file_id: str, max_chars: int = 6000,
+                     before: Optional[datetime] = None) -> str:
+        parts = []
+        for ob in list(self._base.observations) + list(self.extra):
+            if ob.evidence_id != file_id:
+                continue
+            if before is not None and (ob.captured_at is None or ob.captured_at > before):
+                continue
+            parts.append(ob.excerpt)
+        return "\n".join(parts)[:max_chars]

@@ -8,12 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from src.agents.classifier import Classification
+from src.agents.investigator import EvidenceRequest, ResourceJudgement
 from src.batch import BatchRunner
 from src.config import AppConfig
 from src.graph.workflow import WorkflowDeps, build_graph, run_case
 from src.ingestion.index import EvidenceIndex
-from src.models import (CaseResult, DeletionRequest, DeletionStatus, Phase,
-                        ResourceState, Step)
+from src.models import (CaseResult, DeletionRequest, DeletionStatus, Extractor,
+                        Phase, ResourceState, Step)
 from src.output.validator import validate_steps
 from src.planning.planner import Plan, PlannedResource
 
@@ -477,6 +479,79 @@ def test_graph_repair_keeps_last_finding_via_timeline_grounding(deps, index, moc
     assert findings[0].evidence_id
     assert any(s.phase == Phase.REMEDIATION and s.resource_id == "account_005"
                for s in result.steps)
+
+
+def test_graph_vision_extraction_is_request_local(deps, index, mock_llm, monkeypatch):
+    """Code review #18 at graph level: a vision extraction is request-local.
+    The requesting case's cluster is rebuilt over the scoped view, so the
+    vision-grounded resource reaches the planner and its finding cites the
+    vision file — while the shared index stays free of VISION observations and
+    a later case's dossier never sees the extracted text."""
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+    mock_llm.config.vision_model = "vision-model"
+    vision_text = ("search index inspector console: entry search_9001 for "
+                   "leila.haddad@yahoo.com is still present in the live index. "
+                   "ZZVISIONMARKER")
+    monkeypatch.setattr("src.agents.investigator.vision_extract_text",
+                        lambda *a, **kw: vision_text)
+
+    calls = {"n": 0}
+
+    def structured_fn(node, schema, user_prompt):
+        if node != "investigate":
+            return None
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return schema(authorizes_deletion=True, status="INCOMPLETE",
+                          status_rationale="need vision", resource_judgements=[],
+                          coverage_concerns=[],
+                          evidence_requests=[EvidenceRequest(
+                              tool="extract_image_vision", argument="evidence_09")])
+        return schema(authorizes_deletion=True, status="INCOMPLETE",
+                      status_rationale="vision grounded",
+                      resource_judgements=[ResourceJudgement(
+                          resource_id="search_9001", state="PRESENT",
+                          evidence_id="evidence_09",
+                          rationale="search index entry visible in evidence_09")],
+                      coverage_concerns=[], evidence_requests=[])
+
+    mock_llm.structured_fn = structured_fn
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+
+    # the tool ran, and its extraction stayed request-local: the shared index
+    # never receives a VISION observation
+    assert any("extract_image_vision" in t
+               for t in diags.get("investigator_tools", []))
+    assert not any(o.extractor == Extractor.VISION for o in index.observations)
+
+    # the requesting case's planner cited the vision-grounded evidence: the
+    # scoped-view rebuild surfaced search_9001 and the mention upgrade was
+    # grounded on the vision file (evidence_09, captured before audit_at)
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.error is None
+    assert any(s.phase == Phase.FINDING and s.resource_id == "search_9001"
+               and s.evidence_id == "evidence_09" for s in result.steps)
+
+    # cross-case isolation: a later case's dossier is built from the shared
+    # index and must not contain the earlier case's extracted text
+    prompts: list[str] = []
+
+    def capture(node, schema, user_prompt):
+        prompts.append((node, user_prompt))
+        return None
+
+    mock_llm.structured_fn = capture
+    mock_llm.classify_fn = lambda prompt: Classification(
+        authorizes_deletion=True, request_type="delete_account", rationale="mock")
+    other = [r for r in index.load_requests("sample_deletion_requests.csv")
+             if r.case_id == "case_01"][0]
+    run_case(graph, deps, other)
+    investigate_prompts = [p for node, p in prompts if node == "investigate"]
+    assert investigate_prompts
+    assert not any("ZZVISIONMARKER" in p or "search_9001" in p
+                   for p in investigate_prompts)
 
 
 def test_graph_fail_case_unknown_applicability_emits_flagged_placeholder(deps, index, mock_llm):

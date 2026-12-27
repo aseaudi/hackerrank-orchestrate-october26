@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from src.agents.investigator import InvestigatorAgent, _mention_context, EvidenceRequest
-from src.ingestion.index import EvidenceIndex
+from src.ingestion.index import EvidenceIndex, ScopedEvidenceView
 from src.ingestion.readers import Observation, ObservationKind, Extractor
 from src.models import EvidenceFile
 from src.policies.engine import PolicyEngine
@@ -59,12 +59,13 @@ def test_read_evidence_tool_refuses_post_cutoff_file(tmp_path):
     index = _index_with_captures(tmp_path)
     agent = InvestigatorAgent(MockLLM(), index, PolicyEngine([]))
     audit_at = datetime(2026, 9, 10, tzinfo=timezone.utc)
+    view = ScopedEvidenceView(index)
     out = agent._run_tools([EvidenceRequest(tool="read_evidence", argument="evidence_02")],
-                           audit_at, [], "case_1")
+                           audit_at, [], "case_1", view)
     assert "post-cutoff text" not in out
     assert "not eligible at audit_at" in out
 
     out = agent._run_tools([EvidenceRequest(tool="read_evidence", argument="evidence_01")],
-                           audit_at, [], "case_1")
+                           audit_at, [], "case_1", view)
     assert "eligible text" in out
     assert "undated text" not in out

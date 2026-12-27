@@ -79,20 +79,6 @@ class CitationResolver:
             if ob.resource_id:
                 meta.structured_resources.add(ob.resource_id)
 
-    def refresh(self, evidence_id: str) -> None:
-        """Re-accumulate one file's meta after vision observations are appended."""
-        with self._lock:
-            ef = self.index.evidence_files.get(evidence_id)
-            if ef is None:
-                return
-            self._meta[evidence_id] = FileMeta(
-                file_id=ef.file_id, captured_at=ef.captured_at, origin=ef.origin,
-                resource_tokens=set(), structured_resources=set(), systems=set(),
-                has_structured=False)
-            for ob in self.index.observations:
-                if ob.evidence_id == evidence_id:
-                    self._accumulate(ob)
-
     def systems_of(self, file_id: str) -> set[str]:
         with self._lock:
             meta = self._meta.get(file_id)

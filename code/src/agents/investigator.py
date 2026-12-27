@@ -11,12 +11,11 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from ..ingestion.index import EvidenceIndex
+from ..ingestion.index import EvidenceIndex, ScopedEvidenceView
 from ..ingestion.readers import pdf_to_images, vision_extract_text
 from ..llm.client import LLMClient
 from ..models import (DeletionRequest, DeletionRule, Extractor, Observation,
                       ObservationKind, ResolvedIdentity, ResourceState)
-from ..planning.citations import CitationResolver
 from ..policies.engine import Evaluation, PolicyEngine
 from ..temporal.reconstructor import ReconstructedCase, ResourceTimeline
 from .prompts import INVESTIGATOR_SYSTEM, INVESTIGATOR_USER
@@ -157,16 +156,14 @@ def build_dossier(req: DeletionRequest, identity: ResolvedIdentity,
 # --------------------------------------------------------------------- agent
 
 class InvestigatorAgent:
-    def __init__(self, client: LLMClient, index: EvidenceIndex, engine: PolicyEngine,
-                 citations: Optional[CitationResolver] = None):
+    def __init__(self, client: LLMClient, index: EvidenceIndex, engine: PolicyEngine):
         self.client = client
         self.index = index
         self.engine = engine
-        self.citations = citations
 
     def investigate(self, req: DeletionRequest, identity: ResolvedIdentity,
                     rec: ReconstructedCase, evaluations: dict[str, Evaluation],
-                    rules: list[DeletionRule], model: str) -> tuple[InvestigationJudgement, list[str]]:
+                    rules: list[DeletionRule], model: str) -> tuple[InvestigationJudgement, list[str], ScopedEvidenceView]:
         audit_at = req.audit_at
         dossier = build_dossier(req, identity, rec, evaluations, rules, audit_at)
         # append metadata for every evidence file referenced by the timelines so the
@@ -187,6 +184,10 @@ class InvestigatorAgent:
             dossier += ("\n=== EVIDENCE FILES REFERENCED (provenance) ===\n"
                         + "\n".join(meta_lines))
         tool_log: list[str] = []
+        # Vision extractions are request-local (code review #18): the scoped
+        # view merges them into this case's queries without mutating the
+        # shared index, so concurrent cases never observe each other's text.
+        view = ScopedEvidenceView(self.index)
         judgement: Optional[InvestigationJudgement] = None
         for round_i in range(MAX_TOOL_ROUNDS + 1):
             tool_note = ""
@@ -201,7 +202,8 @@ class InvestigatorAgent:
                 schema=InvestigationJudgement,
                 max_tokens=self.client.config.judge_max_tokens)
             if out.evidence_requests and round_i < MAX_TOOL_ROUNDS:
-                extra = self._run_tools(out.evidence_requests, audit_at, tool_log, req.case_id)
+                extra = self._run_tools(out.evidence_requests, audit_at, tool_log,
+                                        req.case_id, view)
                 if extra:
                     dossier += "\n\n=== ADDITIONAL EVIDENCE (requested) ===\n" + extra
                     continue
@@ -209,21 +211,22 @@ class InvestigatorAgent:
             break
         if judgement is None:  # pragma: no cover
             raise RuntimeError("investigator produced no judgement")
-        return judgement, tool_log
+        return judgement, tool_log, view
 
     def _run_tools(self, requests: list[EvidenceRequest], audit_at: datetime,
-                   tool_log: list[str], case_id: str) -> str:
+                   tool_log: list[str], case_id: str,
+                   view: ScopedEvidenceView) -> str:
         parts: list[str] = []
         for er in requests[:3]:
             try:
                 if er.tool == "search_evidence":
-                    obs = self.index.search(er.argument, before=audit_at, limit=15)
+                    obs = view.search(er.argument, before=audit_at, limit=15)
                     body = "\n".join(
                         f"[{o.evidence_id}] {o.captured_at.isoformat() if o.captured_at else '?'} "
                         f"{o.kind.value} {o.system} {o.resource_id}: {o.excerpt[:200]}"
                         for o in obs) or "(no eligible results)"
                 elif er.tool == "read_evidence":
-                    ef = self.index.evidence_files.get(er.argument)
+                    ef = view.evidence_files.get(er.argument)
                     if ef is None:
                         body = f"(unknown evidence_id {er.argument!r})"
                     elif ef.captured_at is None or ef.captured_at > audit_at:
@@ -232,15 +235,17 @@ class InvestigatorAgent:
                                 f"is not eligible at audit_at {audit_at.isoformat()}; "
                                 f"post-cutoff evidence must not influence the answer)")
                     else:
-                        body = self.index.text_excerpt(
+                        body = view.text_excerpt(
                             er.argument, max_chars=5000, before=audit_at) or "(not found)"
                 elif er.tool == "resource_timeline":
-                    obs = self.index.observations_for_resource(er.argument, before=audit_at)
+                    obs = view.observations_for_resource(er.argument, before=audit_at)
                     body = "\n".join(_fmt_obs(o, audit_at) for o in obs[-20:]) or "(none)"
                 elif er.tool == "extract_pdf_vision":
-                    body = self._vision_extract_tool(er.argument, audit_at, case_id, want_pdf=True)
+                    body = self._vision_extract_tool(er.argument, audit_at, case_id,
+                                                     want_pdf=True, view=view)
                 elif er.tool == "extract_image_vision":
-                    body = self._vision_extract_tool(er.argument, audit_at, case_id, want_pdf=False)
+                    body = self._vision_extract_tool(er.argument, audit_at, case_id,
+                                                     want_pdf=False, view=view)
                 else:
                     body = f"(unknown tool {er.tool})"
             except Exception as exc:  # tool failures must not kill the case
@@ -250,14 +255,14 @@ class InvestigatorAgent:
         return "\n".join(parts)
 
     def _vision_extract_tool(self, file_id: str, audit_at: datetime, case_id: str,
-                             want_pdf: bool) -> str:
+                             want_pdf: bool, view: ScopedEvidenceView) -> str:
         """On-demand vision-model extraction for one PDF or image evidence file.
 
         Guards: file_id must exist, extension must match the tool, the file's manifest
         captured_at must be <= audit_at (temporal eligibility), and a vision model must
         be configured. Returns the extracted text (truncated) or a diagnostic message.
         """
-        ef = self.index.evidence_files.get(file_id)
+        ef = view.evidence_files.get(file_id)
         if ef is None:
             return (f"(unknown evidence_id {file_id!r}; pick a file_id from the dossier's "
                     f"EVIDENCE FILES REFERENCED list)")
@@ -298,7 +303,7 @@ class InvestigatorAgent:
                 if text:
                     page_texts.append(f"[page {i}]\n{text[:VISION_PAGE_MAX_CHARS]}")
             body = "\n\n".join(page_texts)
-            self._index_vision_text(ef, body)
+            self._remember_vision_text(ef, body, view)
             if errors:
                 body += "\n(vision extraction errors: " + "; ".join(errors) + ")"
             if not body.strip():
@@ -313,22 +318,23 @@ class InvestigatorAgent:
                     f"{type(exc).__name__}: {exc})")[:VISION_TOOL_MAX_CHARS]
         if not text or not text.strip():
             return "(vision extraction failed: empty response)"
-        self._index_vision_text(ef, text)
+        self._remember_vision_text(ef, text, view)
         return text[:VISION_TOOL_MAX_CHARS]
 
-    def _index_vision_text(self, ef, text: str) -> None:
-        """Ground vision-extracted text as an eligible MENTION observation.
+    @staticmethod
+    def _remember_vision_text(ef, text: str, view: ScopedEvidenceView) -> None:
+        """Record vision-extracted text as a request-local MENTION observation.
 
-        Adds resource/identifier tokens to the global EvidenceIndex (and citation
-        metadata) so deterministic discovery, mention-upgrade, and citation
-        resolution can use vision proof, not just the LLM dossier.
+        The observation is scoped to the requesting case (code review #18):
+        it is never added to the shared EvidenceIndex, so concurrent cases
+        cannot observe each other's extracted text. Dedup by
+        (evidence_id, extractor, excerpt) keeps repeated extractions of the
+        same file from accumulating duplicates within the case.
         """
         excerpt = re.sub(r"\n{2,}", "\n", text)[:20000]
         if not excerpt.strip() or ef.captured_at is None:
             return
-        added = self.index.add_observations([Observation(
+        view.remember(Observation(
             evidence_id=ef.file_id, source_path=ef.file_path, origin=ef.origin,
             captured_at=ef.captured_at, kind=ObservationKind.MENTION,
-            extractor=Extractor.VISION, excerpt=excerpt, confidence=0.85)])
-        if added and self.citations is not None:
-            self.citations.refresh(ef.file_id)
+            extractor=Extractor.VISION, excerpt=excerpt, confidence=0.85))
