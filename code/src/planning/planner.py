@@ -252,6 +252,20 @@ class StepPlanner:
                         "deterministic evidence proves compliance; ignored non-COMPLETE LLM status")
             else:
                 status = llm_status
+                if status == "COMPLETE":
+                    # COMPLETE requires every relevant resource to have a
+                    # provable state. Unresolved (UNKNOWN) states block
+                    # COMPLETE regardless of the LLM's claim or the presence
+                    # of other citable resources.
+                    unknowns = [p.resource_id for p in planned.values()
+                                if p.state == ResourceState.UNKNOWN]
+                    if unknowns:
+                        status = "INCOMPLETE"
+                        discrepancies.append(
+                            "LLM said COMPLETE but some resources have unresolved "
+                            "states; forced INCOMPLETE")
+                        concerns.append(
+                            f"COMPLETE blocked: unresolved states: {unknowns}")
                 if status == "INCOMPLETE":
                     concerns.append(
                         "no violation was grounded and at least one resource lacks a provable state")

@@ -29,7 +29,7 @@ class FakeEngine(PolicyEngine):
 
 
 class FakeCitations:
-    def resolve(self, rid, system, audit):
+    def resolve(self, rid, system, audit, allow_mentions=False):
         return (f"evidence_{rid}", "observed")
 
 
@@ -374,3 +374,22 @@ def test_data_flow_present_state_blocks_complete():
     assert not any(s.operation == "VERIFY_RECORD_PRESENT" for s in plan.steps)
     assert not any(s.operation == "VERIFY_RESTORE_BLOCKED" for s in plan.steps)
     assert any("required treatment" in c for c in plan.coverage_concerns)
+
+
+def test_unknown_state_blocks_complete_even_without_rule():
+    """A resource with no deletion rule but UNKNOWN state still blocks COMPLETE:
+    the grounded check requires all resources to have a provable state, and an
+    LLM COMPLETE claim must not override unresolved states."""
+    engine = PolicyEngine(RULES)
+    planner = StepPlanner(engine, FakeCitations())
+    # CUSTOM_CATEGORY has no rule, so the engine returns satisfied=True
+    tl = _timeline("custom_1", "custom_service", "CUSTOM_CATEGORY",
+                   ResourceState.UNKNOWN)
+    evaluations = {"custom_1": engine.evaluate(
+        "custom_1", tl.system_id, tl.category, tl.state, tl.exposed_fields)}
+    assert evaluations["custom_1"].satisfied  # no rule -> satisfied
+    plan = planner.plan(_req(), _identity(), _rec({"custom_1": tl}),
+                        evaluations, InvestigationJudgement(status="COMPLETE"))
+    assert plan.status == "INCOMPLETE"
+    assert any("unresolved states" in c for c in plan.coverage_concerns)
+    assert any("forced INCOMPLETE" in d for d in plan.discrepancies)
