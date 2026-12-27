@@ -354,13 +354,41 @@ def build_graph(deps: WorkflowDeps):
             match = re.search(r"finding ([^ ]+)", error)
             if match and ("lacks evidence" in error or "invalid/late evidence" in error):
                 bad_finding_resources.add(match.group(1))
+        rec = state.get("rec")
+
+        def _recite_finding(step) -> str:
+            """Re-resolve a valid citation for an uncited/rejected FINDING.
+
+            Tries, in order: the standard resolver; the timeline grounding the
+            violation was derived from (the state observation, or the risk
+            activity recorded as state_evidence_id); and mention-only files.
+            A grounded violation must keep a reportable finding instead of
+            letting the INCOMPLETE row degrade to the fail-case placeholder
+            (code review #12). Returns "" when nothing eligible exists.
+            """
+            candidates = []
+            ev, _how = deps.citations.resolve(step.resource_id, step.system_id,
+                                              req.audit_at)
+            candidates.append(ev)
+            tl = rec.timelines.get(step.resource_id) if rec is not None else None
+            if tl is not None:
+                candidates.append(tl.state_evidence_id or "")
+                if tl.latest_observation is not None:
+                    candidates.append(tl.latest_observation.evidence_id)
+            ev, _how = deps.citations.resolve(step.resource_id, step.system_id,
+                                              req.audit_at, allow_mentions=True)
+            candidates.append(ev)
+            for cand in candidates:
+                if cand and _evidence_ok(cand, req, deps.index):
+                    return cand
+            return ""
+
         uncited_finding_resources = set()
         if bad_finding_resources:
             for s in steps:
                 if s.phase == Phase.FINDING and s.resource_id in bad_finding_resources:
-                    new_ev, _how = deps.citations.resolve(
-                        s.resource_id, s.system_id, req.audit_at)
-                    if new_ev and _evidence_ok(new_ev, req, deps.index):
+                    new_ev = _recite_finding(s)
+                    if new_ev:
                         s.evidence_id = new_ev
                     else:
                         uncited_finding_resources.add(s.resource_id)

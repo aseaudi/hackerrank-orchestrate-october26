@@ -360,11 +360,12 @@ def test_graph_repair_recites_uncited_finding_and_preserves_remediation(deps, in
 
 
 def test_graph_repair_drops_uncited_finding_but_keeps_remediation(deps, index, mock_llm):
-    """When a finding's citation cannot be re-resolved, repair drops ONLY that
-    FINDING step and keeps the resource's remediation and verification, so the
-    remediation plan for an evidenced violation is not silently omitted. A
-    second resource whose finding can be re-cited keeps the INCOMPLETE row
-    contract-valid (it still carries a grounded finding)."""
+    """When a finding's citation cannot be re-resolved by ANY fallback (no
+    resolver citation, no timeline grounding, no mention-only file), repair
+    drops ONLY that FINDING step and keeps the resource's remediation and
+    verification, so the remediation plan for an evidenced violation is not
+    silently omitted. A second resource whose finding can be re-cited keeps
+    the INCOMPLETE row contract-valid (it still carries a grounded finding)."""
     req = [r for r in index.load_requests("sample_deletion_requests.csv")
            if r.case_id == "case_05"][0]
     valid_ev = _earliest_eligible_evidence(index, req)
@@ -402,30 +403,80 @@ def test_graph_repair_drops_uncited_finding_but_keeps_remediation(deps, index, m
 
     deps.planner.plan = stub
 
-    def fake_resolve(resource_id, system_id, audit_at):
-        # account_005 has no eligible evidence to re-cite; account_006 does.
+    def fake_resolve(resource_id, system_id, audit_at, allow_mentions=False):
+        # account_005 has eligible evidence to re-cite; account_006 has no
+        # resolver citation in any mode.
         if resource_id == "account_005":
-            return (None, "")
-        return (valid_ev, "structured")
+            return (valid_ev, "structured")
+        return (None, "")
 
     deps.citations.resolve = fake_resolve
     graph = build_graph(deps)
     result, diags = run_case(graph, deps, req)
-    # account_005's uncited finding is dropped, but its remediation and
+    # account_006 is absent from the reconstruction, so no timeline grounding
+    # can save its finding either: it is dropped, but its remediation and
     # verification survive so the remediation plan is not silently omitted
-    assert not any(s.phase == Phase.FINDING and s.resource_id == "account_005"
+    assert not any(s.phase == Phase.FINDING and s.resource_id == "account_006"
                    for s in result.steps)
-    assert any(s.phase == Phase.REMEDIATION and s.resource_id == "account_005"
+    assert any(s.phase == Phase.REMEDIATION and s.resource_id == "account_006"
                for s in result.steps)
-    assert any(s.phase == Phase.VERIFICATION and s.resource_id == "account_005"
+    assert any(s.phase == Phase.VERIFICATION and s.resource_id == "account_006"
                for s in result.steps)
-    # account_006's finding is re-cited, keeping the INCOMPLETE row valid
-    assert any(s.phase == Phase.FINDING and s.resource_id == "account_006"
+    # account_005's finding is re-cited, keeping the INCOMPLETE row valid
+    assert any(s.phase == Phase.FINDING and s.resource_id == "account_005"
                and s.evidence_id for s in result.steps)
     assert result.deletion_status == DeletionStatus.INCOMPLETE
     assert result.error is None
     assert diags.get("manual_review") is True
-    assert any("account_005" in c for c in diags.get("coverage_concerns", []))
+    assert any("account_006" in c for c in diags.get("coverage_concerns", []))
+
+
+def test_graph_repair_keeps_last_finding_via_timeline_grounding(deps, index, mock_llm):
+    """Code review #12: when the resolver cannot re-cite a finding at all,
+    repair falls back to the timeline grounding the violation was derived
+    from (the state observation). The INCOMPLETE case keeps its only valid
+    FINDING instead of looping repair and degrading to the fail-case
+    placeholder."""
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+
+    def stub(*a, **kw):
+        return Plan(status="INCOMPLETE", steps=[
+            Step(step_no=1, phase=Phase.FINDING, system_id="identity_service",
+                 resource_id="account_005", operation="REPORT_REMAINING_RECORD",
+                 state="PRESENT", evidence_id=""),
+            Step(step_no=2, phase=Phase.REMEDIATION, system_id="identity_service",
+                 resource_id="account_005", operation="DELETE_RECORD",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=3, phase=Phase.VERIFICATION, system_id="identity_service",
+                 resource_id="account_005", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+        ], resources=[
+            PlannedResource(resource_id="account_005", system_id="identity_service",
+                            category="ACCOUNT", state=ResourceState.PRESENT,
+                            violated=True, verify_op="VERIFY_RECORD_ABSENT",
+                            evidence_id=""),
+        ])
+
+    deps.planner.plan = stub
+
+    def fake_resolve(resource_id, system_id, audit_at, allow_mentions=False):
+        # No resolver citation in any mode: only the timeline grounding can
+        # save this finding.
+        return (None, "")
+
+    deps.citations.resolve = fake_resolve
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    # the finding is re-cited from the reconstruction's state observation, so
+    # the INCOMPLETE row keeps a valid FINDING and never degrades
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.error is None
+    findings = [s for s in result.steps if s.phase == Phase.FINDING]
+    assert len(findings) == 1 and findings[0].resource_id == "account_005"
+    assert findings[0].evidence_id
+    assert any(s.phase == Phase.REMEDIATION and s.resource_id == "account_005"
+               for s in result.steps)
 
 
 def test_graph_fail_case_unknown_applicability_emits_flagged_placeholder(deps, index, mock_llm):
