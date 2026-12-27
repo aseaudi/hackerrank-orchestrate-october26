@@ -5,11 +5,13 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 from pydantic import BaseModel, Field
 
 from ..ingestion.index import EvidenceIndex
+from ..ingestion.readers import pdf_to_images, vision_extract_text
 from ..llm.client import LLMClient
 from ..models import (DeletionRequest, DeletionRule, ObservationKind, ResolvedIdentity,
                       ResourceState)
@@ -20,6 +22,9 @@ from .prompts import INVESTIGATOR_SYSTEM, INVESTIGATOR_USER
 MAX_TOOL_ROUNDS = 3
 MAX_MENTION_LINES = 8
 MENTION_CONTEXT_CHARS = 700
+VISION_TOOL_MAX_CHARS = 9000
+VISION_PAGE_MAX_CHARS = 3000
+IMAGE_EXTS = (".png", ".jpg", ".jpeg")
 
 
 class ResourceJudgement(BaseModel):
@@ -190,7 +195,7 @@ class InvestigatorAgent:
                 schema=InvestigationJudgement,
                 max_tokens=self.client.config.judge_max_tokens)
             if out.evidence_requests and round_i < MAX_TOOL_ROUNDS:
-                extra = self._run_tools(out.evidence_requests, audit_at, tool_log)
+                extra = self._run_tools(out.evidence_requests, audit_at, tool_log, req.case_id)
                 if extra:
                     dossier += "\n\n=== ADDITIONAL EVIDENCE (requested) ===\n" + extra
                     continue
@@ -201,7 +206,7 @@ class InvestigatorAgent:
         return judgement, tool_log
 
     def _run_tools(self, requests: list[EvidenceRequest], audit_at: datetime,
-                   tool_log: list[str]) -> str:
+                   tool_log: list[str], case_id: str) -> str:
         parts: list[str] = []
         for er in requests[:3]:
             try:
@@ -216,6 +221,10 @@ class InvestigatorAgent:
                 elif er.tool == "resource_timeline":
                     obs = self.index.observations_for_resource(er.argument, before=audit_at)
                     body = "\n".join(_fmt_obs(o, audit_at) for o in obs[-20:]) or "(none)"
+                elif er.tool == "extract_pdf_vision":
+                    body = self._vision_extract_tool(er.argument, audit_at, case_id, want_pdf=True)
+                elif er.tool == "extract_image_vision":
+                    body = self._vision_extract_tool(er.argument, audit_at, case_id, want_pdf=False)
                 else:
                     body = f"(unknown tool {er.tool})"
             except Exception as exc:  # tool failures must not kill the case
@@ -223,3 +232,50 @@ class InvestigatorAgent:
             tool_log.append(f"{er.tool}({er.argument!r})")
             parts.append(f"-- {er.tool}({er.argument!r}) --\n{body}")
         return "\n".join(parts)
+
+    def _vision_extract_tool(self, file_id: str, audit_at: datetime, case_id: str,
+                             want_pdf: bool) -> str:
+        """On-demand vision-model extraction for one PDF or image evidence file.
+
+        Guards: file_id must exist, extension must match the tool, the file's manifest
+        captured_at must be <= audit_at (temporal eligibility), and a vision model must
+        be configured. Returns the extracted text (truncated) or a diagnostic message.
+        """
+        ef = self.index.evidence_files.get(file_id)
+        if ef is None:
+            return (f"(unknown evidence_id {file_id!r}; pick a file_id from the dossier's "
+                    f"EVIDENCE FILES REFERENCED list)")
+        ext = Path(ef.file_path).suffix.lower()
+        tool_name = "extract_pdf_vision" if want_pdf else "extract_image_vision"
+        if want_pdf and ext != ".pdf":
+            return (f"({tool_name}: {ef.file_path} is not a PDF"
+                    + ("; use extract_image_vision for images)" if ext in IMAGE_EXTS else ")"))
+        if not want_pdf and ext not in IMAGE_EXTS:
+            return (f"({tool_name}: {ef.file_path} is not an image"
+                    + ("; use extract_pdf_vision for PDFs)" if ext == ".pdf" else ")"))
+        if ef.captured_at is None or ef.captured_at > audit_at:
+            cap = ef.captured_at.isoformat() if ef.captured_at else "unknown"
+            return (f"(evidence {file_id} captured_at={cap} is not eligible at audit_at "
+                    f"{audit_at.isoformat()}; post-cutoff evidence must not influence the answer)")
+        cfg = self.client.config
+        if not cfg.vision_model:
+            return ("(vision model not configured; set LLM_VISION_MODEL to enable visual "
+                    "extraction — the indexed OCR/text excerpt remains available via read_evidence)")
+        path = self.index.dataset_dir / ef.file_path
+        if not path.exists():
+            return f"(file missing on disk: {ef.file_path})"
+        if want_pdf:
+            images = pdf_to_images(path)
+            if not images:
+                return "(pdf page rendering failed; pdftoppm unavailable or PDF unreadable)"
+            page_texts = []
+            for i, img in enumerate(images, 1):
+                text = vision_extract_text(img, self.client, cfg, case_id=case_id,
+                                           node="investigate", agent="investigator")
+                if text:
+                    page_texts.append(f"[page {i}]\n{text[:VISION_PAGE_MAX_CHARS]}")
+            body = "\n\n".join(page_texts) if page_texts else "(vision extraction failed for all pages)"
+            return body[:VISION_TOOL_MAX_CHARS]
+        text = vision_extract_text(path, self.client, cfg, case_id=case_id,
+                                   node="investigate", agent="investigator")
+        return (text or "(vision extraction failed)")[:VISION_TOOL_MAX_CHARS]

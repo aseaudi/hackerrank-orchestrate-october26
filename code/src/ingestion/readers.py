@@ -9,6 +9,8 @@ extractor method, and a traceable excerpt.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -99,6 +101,30 @@ def pdf_to_text(path: Path) -> str:
 
 def ocr_image(path: Path) -> str:
     return _cached_text(path, "tesseract", [])
+
+
+def pdf_to_images(path: Path, max_pages: int = 3) -> list[Path]:
+    """Render PDF pages to PNG images (pdftoppm, 150 DPI); disk-cached. Returns image paths."""
+    cache_dir = CACHE_DIR / "pdf_pages"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    stat = path.stat()
+    prefix = cache_dir / f"{path.stem}_{int(stat.st_mtime)}_{stat.st_size}"
+    existing = sorted(cache_dir.glob(f"{prefix.name}*.png"))
+    if existing:
+        return existing[:max_pages]
+    try:
+        subprocess.run(
+            ["pdftoppm", "-png", "-r", "150", str(path), str(prefix)],
+            capture_output=True, timeout=180)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return []
+    return sorted(cache_dir.glob(f"{prefix.name}*.png"))[:max_pages]
+
+
+def image_to_base64(path: Path) -> str:
+    """Encode an image file as base64 for the vision-model API."""
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode("utf-8")
 
 
 # --------------------------------------------------------------------- table mapping
@@ -548,6 +574,51 @@ def read_txt_file(ev: EvidenceFile, root: Path) -> list[Observation]:
 
 
 # --------------------------------------------------------------------- PDF / OCR
+
+VISION_PROMPT = """Extract ALL text visible in this document page or screenshot, preserving \
+the layout as closely as plain text allows. Pay special attention to:
+- identifiers: emails, phone numbers, user ids (user_NNN), resource ids \
+(account_NNN, search_NNN, support_NNN, export_NNN, backup_NNN, data_flow_NNN, \
+analytics_NNN, audit_record_NNN, tombstone_NNN, marketing_NNN, cache_NNN, \
+email_delivery_NNN, object_NNN)
+- record states/statuses (e.g. ACTIVE, DELETED, Ready, Blocked, enabled)
+- timestamps and dates
+Output the text verbatim. Do not summarize, do not add commentary."""
+
+
+def vision_extract_text(image_path: Path, llm_client, llm_config, *,
+                        case_id: str, node: str, agent: str,
+                        prompt: str = VISION_PROMPT,
+                        max_chars: int = 20000) -> Optional[str]:
+    """Extract text from one image via the vision model; disk-cached per image+prompt.
+
+    Returns None when the vision model is not configured or extraction fails; callers
+    decide how to surface that (agent tools report it back to the LLM).
+    """
+    if not llm_config or not llm_config.vision_model:
+        return None
+    stat = image_path.stat()
+    prompt_tag = hashlib.md5(prompt.encode("utf-8")).hexdigest()[:8]
+    cache_file = (CACHE_DIR / "vision" /
+                  f"{image_path.stem}_{int(stat.st_mtime)}_{stat.st_size}_{prompt_tag}.txt")
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    if cache_file.exists():
+        cached = cache_file.read_text(encoding="utf-8", errors="replace")
+        if cached.strip():
+            return cached[:max_chars]
+    try:
+        response = llm_client.vision(
+            case_id=case_id, node=node, agent=agent,
+            model=llm_config.vision_model,
+            image_base64=image_to_base64(image_path),
+            prompt=prompt, max_tokens=4096)
+        text = response.content or ""
+    except Exception:
+        return None
+    if text.strip():
+        cache_file.write_text(text, encoding="utf-8")
+    return text[:max_chars]
+
 
 def read_pdf_file(ev: EvidenceFile, root: Path) -> list[Observation]:
     path = root / ev.file_path

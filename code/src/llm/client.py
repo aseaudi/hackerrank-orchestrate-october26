@@ -152,6 +152,94 @@ class LLMClient:
         raise LLMProviderError(f"LLM call failed after {retries} retries: {last_err}",
                                status=getattr(last_err, "code", None))
 
+    # ------------------------------------------------------------------ vision model
+
+    def vision(self, *, case_id: str, node: str, agent: str, model: str,
+               image_base64: str, prompt: str,
+               max_tokens: Optional[int] = None) -> LLMResponse:
+        """Call vision model with a base64-encoded image and text prompt."""
+        cfg = self.config
+        if not cfg.enabled:
+            raise LLMProviderError("LLM not configured (set LLM_BASE_URL/LLM_API_KEY)")
+        
+        url = _chat_endpoint(cfg.base_url)
+        
+        # OpenAI-compatible vision message format
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{image_base64}"}
+                    }
+                ]
+            }
+        ]
+        
+        body = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens or cfg.max_tokens,
+            "temperature": cfg.temperature,
+        }
+        
+        last_err: Optional[Exception] = None
+        t0 = time.time()
+        retries = 0
+        
+        for attempt in range(cfg.max_retries + 1):
+            try:
+                data = self._do_request(url, json.dumps(body).encode())
+                latency = time.time() - t0
+                content = data["choices"][0]["message"]["content"] or ""
+                usage = data.get("usage") or {}
+                prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+                completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+                reasoning = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0)
+                cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
+                usage_available = bool(usage) and "prompt_tokens" in usage
+                
+                self.ledger.record(UsageRecord(
+                    case_id=case_id, node=node, agent=agent, provider=self.provider,
+                    model=model, prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens, reasoning_tokens=reasoning,
+                    cached_tokens=cached, latency_s=latency, retries=retries,
+                    success=True, timestamp=t0))
+                
+                return LLMResponse(content=content, model=model, prompt_tokens=prompt_tokens,
+                                   completion_tokens=completion_tokens,
+                                   reasoning_tokens=reasoning, cached_tokens=cached,
+                                   usage_available=usage_available, latency_s=latency,
+                                   retries=retries)
+            except urllib.error.HTTPError as exc:
+                last_err = exc
+                status = exc.code
+                if status in (401, 403, 404):
+                    break
+                if status == 429 or status >= 500:
+                    retries += 1
+                    time.sleep(cfg.retry_backoff_s * (2 ** min(attempt, 4)))
+                    continue
+                break
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_err = exc
+                retries += 1
+                time.sleep(cfg.retry_backoff_s * (2 ** min(attempt, 4)))
+                continue
+            except (KeyError, IndexError, json.JSONDecodeError) as exc:
+                last_err = exc
+                break
+        
+        latency = time.time() - t0
+        self.ledger.record(UsageRecord(
+            case_id=case_id, node=node, agent=agent, provider=self.provider, model=model,
+            latency_s=latency, retries=retries, success=False,
+            error=str(last_err)[:300], timestamp=t0))
+        raise LLMProviderError(f"Vision LLM call failed after {retries} retries: {last_err}",
+                               status=getattr(last_err, "code", None))
+
     # ------------------------------------------------------------------ structured output
 
     def structured(self, *, case_id: str, node: str, agent: str, model: str,

@@ -41,6 +41,10 @@ You may request more evidence via tools before answering (at most 3 rounds):
 - search_evidence(query, before): keyword search over eligible evidence
 - read_evidence(evidence_id): full excerpts of one eligible evidence file
 - resource_timeline(resource_id): all eligible observations for one resource
+- extract_pdf_vision(evidence_id): re-read a PDF evidence file with a vision model (pages are rendered and read visually). Use ONLY when the indexed pdftotext excerpt looks garbled, truncated, or missing identifiers the document should contain.
+- extract_image_vision(evidence_id): read a screenshot/image evidence file with a vision model. Use ONLY when the indexed OCR text is too noisy to judge — e.g. identifiers appear corrupted (OCR character errors like "outiook" for "outlook", "export 1261" for "export_1261") or the screenshot content is unclear.
+
+Vision tools cost extra model calls: prefer search_evidence/read_evidence first and escalate to a vision tool only when the indexed text is insufficient. They enforce the audit_at cutoff — evidence captured after audit_at is refused. Cite the original evidence_id (the PDF/image file) when a vision extraction supports a judgement.
 
 Respond with a single JSON object and nothing else. Keep every rationale string to one short sentence; do not narrate your reasoning outside the JSON.
 {"authorizes_deletion": true|false|null (null only if the request text is missing),
@@ -48,4 +52,4 @@ Respond with a single JSON object and nothing else. Keep every rationale string 
  "status": "COMPLETE|INCOMPLETE",
  "status_rationale": "...",
  "coverage_concerns": ["..."],
- "evidence_requests": [{"tool": "search_evidence|read_evidence|resource_timeline", "argument": "..."}]}
+ "evidence_requests": [{"tool": "search_evidence|read_evidence|resource_timeline|extract_pdf_vision|extract_image_vision", "argument": "evidence_id (vision tools) or query/resource_id (other tools)"}]}
