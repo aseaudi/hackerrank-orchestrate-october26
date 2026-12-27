@@ -434,6 +434,67 @@ def test_graph_repair_drops_uncited_finding_but_keeps_remediation(deps, index, m
     assert any("account_006" in c for c in diags.get("coverage_concerns", []))
 
 
+def test_graph_repair_all_findings_ungroundable_fails_loud(deps, index, mock_llm):
+    """Code review review-3 #3: when EVERY finding of an INCOMPLETE case is
+    genuinely ungroundable (no resolver citation, no timeline grounding, no
+    mention-only file), repair must not fabricate evidence. It drops the
+    findings, the finding-less INCOMPLETE cannot be re-stated (violated
+    resources block completion), the bounded repair loop gives up, and the
+    case ends as the contract-invalid placeholder: INCOMPLETE with no steps,
+    carrying `error` so resume retries it, flagged for manual review."""
+    req = [r for r in index.load_requests("sample_deletion_requests.csv")
+           if r.case_id == "case_05"][0]
+
+    def stub(*a, **kw):
+        # synthetic resources absent from the reconstruction: no timeline can
+        # ground their findings
+        return Plan(status="INCOMPLETE", steps=[
+            Step(step_no=1, phase=Phase.FINDING, system_id="identity_service",
+                 resource_id="account_91001", operation="REPORT_REMAINING_RECORD",
+                 state="PRESENT", evidence_id=""),
+            Step(step_no=2, phase=Phase.FINDING, system_id="identity_service",
+                 resource_id="account_91002", operation="REPORT_REMAINING_RECORD",
+                 state="PRESENT", evidence_id=""),
+            Step(step_no=3, phase=Phase.REMEDIATION, system_id="identity_service",
+                 resource_id="account_91001", operation="DELETE_RECORD",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=4, phase=Phase.REMEDIATION, system_id="identity_service",
+                 resource_id="account_91002", operation="DELETE_RECORD",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=5, phase=Phase.VERIFICATION, system_id="identity_service",
+                 resource_id="account_91001", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+            Step(step_no=6, phase=Phase.VERIFICATION, system_id="identity_service",
+                 resource_id="account_91002", operation="VERIFY_RECORD_ABSENT",
+                 state="ABSENT", evidence_id=""),
+        ], resources=[
+            PlannedResource(resource_id="account_91001", system_id="identity_service",
+                            category="ACCOUNT", state=ResourceState.PRESENT,
+                            violated=True, verify_op="VERIFY_RECORD_ABSENT",
+                            evidence_id=""),
+            PlannedResource(resource_id="account_91002", system_id="identity_service",
+                            category="ACCOUNT", state=ResourceState.PRESENT,
+                            violated=True, verify_op="VERIFY_RECORD_ABSENT",
+                            evidence_id=""),
+        ])
+
+    deps.planner.plan = stub
+    deps.citations.resolve = lambda *a, **kw: (None, "")
+    graph = build_graph(deps)
+    result, diags = run_case(graph, deps, req)
+    # the safe fail-loud outcome: no fabricated finding, contract-invalid
+    # placeholder row that resume will retry
+    assert result.deletion_status == DeletionStatus.INCOMPLETE
+    assert result.steps == []
+    assert result.error  # flagged for review, not a silent placeholder
+    assert any("no FINDING" in e for e in diags.get("failure_reasons", []))
+    assert diags.get("manual_review") is True
+    # both ungroundable findings are recorded as coverage concerns
+    concerns = diags.get("coverage_concerns", [])
+    assert any("account_91001" in c for c in concerns)
+    assert any("account_91002" in c for c in concerns)
+
+
 def test_graph_repair_keeps_last_finding_via_timeline_grounding(deps, index, mock_llm):
     """Code review #12: when the resolver cannot re-cite a finding at all,
     repair falls back to the timeline grounding the violation was derived
