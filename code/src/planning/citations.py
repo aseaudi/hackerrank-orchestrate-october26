@@ -143,9 +143,6 @@ class CitationResolver:
             return loose[-1][1], "system_fallback"
         return None, "none"
 
-    def resolve_activity(self, activity_id: str) -> Optional[str]:
-        return activity_id if activity_id.startswith("activity_") else None
-
     # Activity types that are semantically appropriate for each finding operation.
     # Record-state findings (REPORT_REMAINING_RECORD, REPORT_EXPOSED_PII) require
     # file evidence, not activity claims.

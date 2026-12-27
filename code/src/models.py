@@ -139,10 +139,6 @@ SYSTEM_RECORD_TYPE = {
     "marketing_platform": "MARKETING_PROFILE",
 }
 
-DIRECT_IDENTIFIER_FIELDS = {"full_name", "name", "display_name", "requester_name",
-                            "email", "requester_email", "owner_email", "customer_email",
-                            "phone", "requester_phone", "email_hash"}
-
 
 # --------------------------------------------------------------------------- evidence
 

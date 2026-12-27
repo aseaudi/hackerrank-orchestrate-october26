@@ -382,7 +382,6 @@ class StepPlanner:
                 op_order = REMEDIATION_OP_ORDER.get(s.operation, 99)
             else:
                 op_order = VERIFICATION_OP_ORDER.get(s.operation, 99)
-            return (s.phase.value in ("FINDING", "REMEDIATION", "VERIFICATION"),
-                    {"FINDING": 0, "REMEDIATION": 1, "VERIFICATION": 2}[s.phase.value],
+            return ({"FINDING": 0, "REMEDIATION": 1, "VERIFICATION": 2}[s.phase.value],
                     op_order, s.system_id, s.resource_id)
         return sorted(steps, key=key)

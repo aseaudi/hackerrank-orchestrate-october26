@@ -45,7 +45,6 @@ class LLMConfig:
     timeout_s: float = 120.0
     max_retries: int = 3
     retry_backoff_s: float = 2.0
-    concurrency: int = 4
 
     @property
     def enabled(self) -> bool:
@@ -62,7 +61,6 @@ class AppConfig:
     output_path: Path = DEFAULT_OUTPUT
     llm: LLMConfig = field(default_factory=LLMConfig)
     workers: int = 4
-    verbose: bool = False
 
     @staticmethod
     def from_env(dataset_dir: Path | None = None, output_path: Path | None = None) -> "AppConfig":
@@ -74,12 +72,6 @@ class AppConfig:
             or os.environ.get("OPENAI_API_KEY")
             or os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
         )
-        # The Orange LiteLLM proxy rejects keys with a stray "xxx" prefix; normalize only
-        # when the raw key fails the expected "sk-" shape (recorded in usage report).
-        key_note = ""
-        if api_key and not api_key.startswith("sk-") and api_key.startswith("xxx") and api_key[3:].startswith("sk-"):
-            api_key = api_key[3:]
-            key_note = "stripped stray 'xxx' prefix from LLM key"
         cfg = AppConfig(
             dataset_dir=dataset_dir or DATASET_DIR,
             output_path=output_path or DEFAULT_OUTPUT,
@@ -97,10 +89,7 @@ class AppConfig:
                 judge_max_tokens=int(os.environ.get("LLM_JUDGE_MAX_TOKENS", "16000")),
                 classifier_max_tokens=int(os.environ.get("LLM_CLASSIFIER_MAX_TOKENS", "1200")),
                 timeout_s=float(os.environ.get("LLM_TIMEOUT_S", "180")),
-                concurrency=int(os.environ.get("LLM_CONCURRENCY", "1")),
             ),
             workers=int(os.environ.get("BATCH_WORKERS", "1")),
         )
-        if key_note and os.environ.get("GHOST_DEBUG"):
-            print(f"[config] {key_note}")
         return cfg
