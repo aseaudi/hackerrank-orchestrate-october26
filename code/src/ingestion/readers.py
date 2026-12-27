@@ -103,7 +103,11 @@ CACHE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "extract"
 
 # Per-cache-key locks so concurrent batch workers do not duplicate (paid)
 # extraction for the same file while one of them is already producing it, and so
-# the check-then-fill of the disk cache is atomic (code review #18).
+# the check-then-fill of the disk cache is atomic (code review #18). The dict
+# grows one lock per distinct cache path and is never pruned; that is bounded in
+# practice by the evidence-file count (code review review-3 #5). A bounded lock
+# pool was rejected: it would make two distinct files share a lock, serializing
+# multi-second vision/OCR calls that are independent of each other.
 _cache_locks: dict = {}
 _cache_locks_guard = threading.Lock()
 
@@ -637,8 +641,16 @@ def vision_extract_text(image_path: Path, llm_client, llm_config, *,
         return None
     stat = image_path.stat()
     prompt_tag = hashlib.md5(prompt.encode("utf-8")).hexdigest()[:8]
+    # The cache key includes the configured model/provider (code review
+    # review-3 #5): re-running with a different LLM_VISION_MODEL / LLM_PROVIDER
+    # must not reuse the previous model's cached extraction for the same
+    # image+prompt, so results stay reproducible across configuration changes.
+    model_tag = hashlib.md5(
+        f"{llm_config.provider}/{llm_config.vision_model}".encode("utf-8")
+    ).hexdigest()[:8]
     cache_file = (CACHE_DIR / "vision" /
-                  f"{_path_key(image_path)}_{int(stat.st_mtime)}_{stat.st_size}_{prompt_tag}.txt")
+                  f"{_path_key(image_path)}_{int(stat.st_mtime)}_{stat.st_size}"
+                  f"_{prompt_tag}_{model_tag}.txt")
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     with _cache_lock_for(str(cache_file)):
         if cache_file.exists():

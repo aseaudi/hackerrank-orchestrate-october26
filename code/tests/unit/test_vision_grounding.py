@@ -5,6 +5,7 @@ import base64
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -62,6 +63,41 @@ def test_vision_extract_text_surfaces_provider_errors(tmp_path, monkeypatch):
     with pytest.raises(LLMProviderError, match="auth failed"):
         readers.vision_extract_text(img, FailingClient(), cfg,
                                     case_id="c", node="n", agent="a")
+
+
+def test_vision_cache_key_includes_model(tmp_path, monkeypatch):
+    """Code review review-3 #5: the vision disk cache key includes the
+    configured model/provider, so re-running with a different LLM_VISION_MODEL
+    does not reuse the previous model's cached extraction for the same
+    image+prompt — results stay reproducible across configuration changes."""
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setattr(readers, "CACHE_DIR", tmp_path / "cache")
+
+    calls: list = []
+
+    class FakeClient:
+        def vision(self, **kwargs):
+            calls.append(kwargs.get("model"))
+            return SimpleNamespace(content=f"text-by-{kwargs.get('model')}")
+
+    cfg_a = LLMConfig(base_url="http://mock/v1", api_key="mock",
+                      provider="prov", vision_model="model-a")
+    cfg_b = LLMConfig(base_url="http://mock/v1", api_key="mock",
+                      provider="prov", vision_model="model-b")
+
+    # first call with model-a: hits the API and caches the result
+    assert readers.vision_extract_text(img, FakeClient(), cfg_a,
+                                       case_id="c", node="n", agent="a") == "text-by-model-a"
+    assert calls == ["model-a"]
+    # repeat with model-a: served from cache, no second API call
+    assert readers.vision_extract_text(img, FakeClient(), cfg_a,
+                                       case_id="c", node="n", agent="a") == "text-by-model-a"
+    assert calls == ["model-a"]
+    # different model: cache miss, fresh API call — model-a's text is not reused
+    assert readers.vision_extract_text(img, FakeClient(), cfg_b,
+                                       case_id="c", node="n", agent="a") == "text-by-model-b"
+    assert calls == ["model-a", "model-b"]
 
 
 def test_vision_tool_grounds_text_request_local(tmp_path, monkeypatch):
