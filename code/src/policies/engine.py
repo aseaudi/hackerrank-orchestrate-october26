@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
+from ..ingestion.readers import EMAIL_RE
 from ..models import DeletionRule, ResourceState
 
 # DATA_FLOW is a lifecycle control rather than a deletion-rule data category in
@@ -69,6 +70,26 @@ class PolicyEngine:
         return self.rules.get(category)
 
     @staticmethod
+    def _field_by_name(fields: dict, exact: tuple[str, ...], fragment: str):
+        """Field lookup tolerant of record-schema variation (code review #6).
+
+        Evidence schemas name the same concept differently (email, user_email,
+        customer_email, requester_email, owner_email, ...), so exact-key-only
+        lookups are brittle. Exact names win; otherwise the first key whose
+        name contains ``fragment`` (case-insensitive) is used. Returns None
+        when no key matches, leaving the caller to apply its conservative
+        default.
+        """
+        for key in exact:
+            if key in fields:
+                return fields[key]
+        frag = fragment.lower()
+        for key in fields:
+            if frag in str(key).lower():
+                return fields[key]
+        return None
+
+    @staticmethod
     def _condition_applies(rule: Optional[DeletionRule], state: ResourceState,
                            fields: dict, audit_at: Optional[datetime]) -> bool:
         """Evaluate the small, participant-facing condition vocabulary in the CSV."""
@@ -119,7 +140,7 @@ class PolicyEngine:
             # so it is no longer attributable either.
             return state not in (ResourceState.ABSENT, ResourceState.ANONYMIZED)
         if "shared" in condition:
-            shared = fields.get("shared_context", fields.get("shared", None))
+            shared = PolicyEngine._field_by_name(fields, ("shared_context", "shared"), "shar")
             if shared is None:
                 # Missing shared-context evidence cannot prove the conversation
                 # is free of shared customer/agent/order context, so the
@@ -133,15 +154,20 @@ class PolicyEngine:
             # record explicitly carries a shared flag, the condition fails and
             # the attachment must not be deleted. Absent evidence stays
             # conservatively active.
-            shared = fields.get("shared", fields.get("shared_context", None))
+            shared = PolicyEngine._field_by_name(fields, ("shared", "shared_context"), "shar")
             if shared is not None:
                 return str(shared).lower() not in {"true", "1", "yes"}
             return True
         if "contains a user email" in condition or "contains user email" in condition:
             # Email-delivery log condition (rule_11): the REDACT applies when the
-            # log carries a user email address. A record with an explicitly empty
-            # email field fails the condition; absent evidence stays conservative.
-            email = fields.get("email", fields.get("user_email", None))
+            # log carries a user email address. Scan every value first (the
+            # address may sit in a message body or a differently named field),
+            # then fall back to email-named keys. A record whose only email
+            # evidence is explicitly empty fails the condition; absent evidence
+            # stays conservative.
+            if any(EMAIL_RE.search(str(v)) for v in fields.values()):
+                return True
+            email = PolicyEngine._field_by_name(fields, ("email", "user_email"), "email")
             if email is not None:
                 return bool(str(email).strip())
             return True

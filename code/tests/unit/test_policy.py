@@ -301,3 +301,61 @@ def test_email_delivery_log_condition_parsed(engine):
                                   fields={"email": ""})
     # Empty email fails the REDACT condition -> DELETE fallback
     assert empty_email.required_action == "DELETE"
+
+
+def test_shared_condition_matches_variant_keys(engine):
+    # Code review #6: the shared-context condition must not depend on the
+    # exact key names. A variant key carrying an explicit false fails the
+    # condition (DELETE fallback), while a variant key without one keeps the
+    # conservative REDACT.
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"],
+                         fields={"is_shared": "false"})
+    assert ev.required_action == "DELETE"
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"],
+                         fields={"shared_with_team": "no"})
+    assert ev.required_action == "DELETE"
+    ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
+                         ResourceState.PRESENT, ["requester_email"],
+                         fields={"shared_scope": "true"})
+    assert ev.required_action == "REDACT"
+
+
+def test_attachment_ownership_matches_variant_keys(engine):
+    # Code review #6: rule_06 ownership must also tolerate variant key names.
+    ev = engine.evaluate("object_1", "support_platform", "SUPPORT_ATTACHMENT",
+                         ResourceState.PRESENT, [],
+                         fields={"is_shared": "true"})
+    assert ev.required_action == "RETAIN"
+    ev = engine.evaluate("object_1", "support_platform", "SUPPORT_ATTACHMENT",
+                         ResourceState.PRESENT, [],
+                         fields={"shared_flag": "false"})
+    assert ev.required_action == "DELETE"
+
+
+def test_email_condition_scans_values_and_variant_keys(engine):
+    # Code review #6: rule_11 must find the email address wherever the record
+    # carries it, not only under the exact email/user_email keys.
+    rules_with_11 = RULES + [
+        DeletionRule(rule_id="rule_11", data_category="EMAIL_DELIVERY_LOG",
+                     condition="Log contains a user email address",
+                     required_action="REDACT"),
+    ]
+    policy = PolicyEngine(rules_with_11)
+
+    def action(fields):
+        return policy.evaluate("email_delivery_1", "notification_service",
+                               "EMAIL_DELIVERY_LOG", ResourceState.PRESENT, [],
+                               fields=fields).required_action
+
+    # address embedded in a differently named field / message body -> REDACT
+    assert action({"recipient_email": "user@example.com"}) == "REDACT"
+    assert action({"message": "bounce for bob@example.com"}) == "REDACT"
+    # an empty exact key does not hide an address elsewhere in the record
+    assert action({"email": "", "message": "bounce for bob@example.com"}) == "REDACT"
+    # an explicitly empty email under a variant key fails the condition
+    assert action({"customer_email": ""}) == "DELETE"
+    # no email evidence at all stays conservative (REDACT, not DELETE)
+    assert action({"message": "delivery failed"}) == "REDACT"
+    assert action({}) == "REDACT"
