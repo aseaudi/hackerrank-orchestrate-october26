@@ -265,11 +265,15 @@ class EvidenceIndex:
         return {ob.system for ob in self.observations
                 if ob.evidence_id == file_id and ob.system}
 
-    def text_excerpt(self, file_id: str, max_chars: int = 6000) -> str:
+    def text_excerpt(self, file_id: str, max_chars: int = 6000,
+                     before: Optional[datetime] = None) -> str:
         parts = []
         for ob in self.observations:
-            if ob.evidence_id == file_id:
-                parts.append(ob.excerpt)
+            if ob.evidence_id != file_id:
+                continue
+            if before is not None and (ob.captured_at is None or ob.captured_at > before):
+                continue
+            parts.append(ob.excerpt)
         return "\n".join(parts)[:max_chars]
 
     def search(self, query: str, before: Optional[datetime] = None,

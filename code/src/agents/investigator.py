@@ -223,7 +223,17 @@ class InvestigatorAgent:
                         f"{o.kind.value} {o.system} {o.resource_id}: {o.excerpt[:200]}"
                         for o in obs) or "(no eligible results)"
                 elif er.tool == "read_evidence":
-                    body = self.index.text_excerpt(er.argument, max_chars=5000) or "(not found)"
+                    ef = self.index.evidence_files.get(er.argument)
+                    if ef is None:
+                        body = f"(unknown evidence_id {er.argument!r})"
+                    elif ef.captured_at is None or ef.captured_at > audit_at:
+                        body = (f"(evidence {er.argument} captured_at="
+                                f"{ef.captured_at.isoformat() if ef.captured_at else 'unknown'} "
+                                f"is not eligible at audit_at {audit_at.isoformat()}; "
+                                f"post-cutoff evidence must not influence the answer)")
+                    else:
+                        body = self.index.text_excerpt(
+                            er.argument, max_chars=5000, before=audit_at) or "(not found)"
                 elif er.tool == "resource_timeline":
                     obs = self.index.observations_for_resource(er.argument, before=audit_at)
                     body = "\n".join(_fmt_obs(o, audit_at) for o in obs[-20:]) or "(none)"
