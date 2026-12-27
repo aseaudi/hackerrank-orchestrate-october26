@@ -244,3 +244,53 @@ def test_policy_intent_none_preserves_existing_behavior(engine):
     ev = engine.evaluate("support_1", "support_platform", "SUPPORT_MESSAGE",
                          ResourceState.PRESENT, ["requester_email"], fields={})
     assert ev.required_action == "REDACT"
+
+
+def test_shared_attachment_fails_delete_condition(engine):
+    # rule_06: DELETE applies only when the attachment belongs only to the
+    # subject. An explicitly shared attachment fails the condition and must
+    # not be deleted (falls back to RETAIN).
+    ev = engine.evaluate("object_1", "support_platform", "SUPPORT_ATTACHMENT",
+                         ResourceState.PRESENT, [],
+                         fields={"shared": "true"})
+    assert ev.required_action == "RETAIN"
+    assert ev.violation is None or ev.violation.remediation_op != "DELETE_RECORD"
+
+
+def test_unshared_attachment_still_deleted(engine):
+    # rule_06 with an explicitly unshared attachment: condition holds, DELETE.
+    ev = engine.evaluate("object_1", "support_platform", "SUPPORT_ATTACHMENT",
+                         ResourceState.PRESENT, [],
+                         fields={"shared": "false"})
+    assert ev.required_action == "DELETE"
+    assert ev.violation is not None and ev.violation.remediation_op == "DELETE_RECORD"
+
+
+def test_anonymized_record_is_not_attributable(engine):
+    # rule_07: ANONYMIZE applies while the record is attributable. An already
+    # ANONYMIZED record is no longer attributable, so the condition fails;
+    # the record is already in the desired terminal state.
+    ev = engine.evaluate("analytics_1", "analytics_platform", "ANALYTICS_PROFILE",
+                         ResourceState.ANONYMIZED, [])
+    assert ev.satisfied
+    assert ev.verify_op == "VERIFY_RECORD_ANONYMIZED"
+
+
+def test_email_delivery_log_condition_parsed(engine):
+    # rule_11: REDACT applies when the log contains a user email. An explicitly
+    # empty email field fails the condition.
+    rules_with_11 = RULES + [
+        DeletionRule(rule_id="rule_11", data_category="EMAIL_DELIVERY_LOG",
+                     condition="Log contains a user email address",
+                     required_action="REDACT"),
+    ]
+    policy = PolicyEngine(rules_with_11)
+    with_email = policy.evaluate("email_delivery_1", "notification_service",
+                                 "EMAIL_DELIVERY_LOG", ResourceState.PRESENT, [],
+                                 fields={"email": "user@example.com"})
+    assert with_email.required_action == "REDACT"
+    empty_email = policy.evaluate("email_delivery_1", "notification_service",
+                                  "EMAIL_DELIVERY_LOG", ResourceState.PRESENT, [],
+                                  fields={"email": ""})
+    # Empty email fails the REDACT condition -> DELETE fallback
+    assert empty_email.required_action == "DELETE"

@@ -115,7 +115,9 @@ class PolicyEngine:
         if "attributable" in condition:
             # A clean terminal state still needs its evidence-backed verification;
             # only an explicit absent record makes the attribution condition moot.
-            return state != ResourceState.ABSENT
+            # An ANONYMIZED record has been irreversibly unlinked from the user,
+            # so it is no longer attributable either.
+            return state not in (ResourceState.ABSENT, ResourceState.ANONYMIZED)
         if "shared" in condition:
             shared = fields.get("shared_context", fields.get("shared", None))
             if shared is None:
@@ -125,6 +127,24 @@ class PolicyEngine:
                 # REDACT treatment rather than falling through to DELETE.
                 return True
             return str(shared).lower() not in {"false", "0", "no"}
+        if "only subject" in condition or "belongs only to" in condition:
+            # Attachment ownership (rule_06): the DELETE applies only when the
+            # attachment belongs exclusively to the deletion subject. If the
+            # record explicitly carries a shared flag, the condition fails and
+            # the attachment must not be deleted. Absent evidence stays
+            # conservatively active.
+            shared = fields.get("shared", fields.get("shared_context", None))
+            if shared is not None:
+                return str(shared).lower() not in {"true", "1", "yes"}
+            return True
+        if "contains a user email" in condition or "contains user email" in condition:
+            # Email-delivery log condition (rule_11): the REDACT applies when the
+            # log carries a user email address. A record with an explicitly empty
+            # email field fails the condition; absent evidence stays conservative.
+            email = fields.get("email", fields.get("user_email", None))
+            if email is not None:
+                return bool(str(email).strip())
+            return True
         # Attachment ownership and restore-blockability require corroborating
         # evidence fields when present; absent fields remain conservatively active.
         return True
@@ -144,9 +164,14 @@ class PolicyEngine:
         rule = self.rule_for(category)
         condition_applies = self._condition_applies(rule, state, fields, audit_at)
         fallback_action = None
-        if not condition_applies and rule is not None \
-                and rule.required_action in ("RETAIN", "REDACT"):
-            fallback_action = "DELETE"
+        if not condition_applies and rule is not None:
+            if rule.required_action in ("RETAIN", "REDACT"):
+                fallback_action = "DELETE"
+            elif rule.required_action == "DELETE":
+                # A DELETE rule whose condition does not hold (e.g. a shared
+                # attachment) must not be deleted: fall back to retention so the
+                # record is preserved rather than destroyed.
+                fallback_action = "RETAIN"
 
         if category == "BACKUP_ARCHIVE" and fallback_action is None and policy_intent is None:
             required = "RETAIN"
